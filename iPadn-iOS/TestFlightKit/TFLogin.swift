@@ -236,8 +236,8 @@ public enum TFLogin {
         // account owns, so a foreign snapshot must be gone first.
         AccountScope.activate(dsid: accountDsid, log: log)
 
-        log("sign-in: import account into the mac identity")
-        try await mac.importAccount(account)
+        // AppleAuth v0.1.3 has no importAccount API. loginStoreWithPET accepts
+        // AccountSession directly and performs the exchange with this Mac device handle.
 
         // The store exchange is called as instructed; its parse of the new
         // `/auth/v1/native/fast` response may throw, and the Set-Cookie headers have
@@ -272,11 +272,8 @@ public enum TFLogin {
                                                   storeFront: String?,
                                                   log: @escaping @Sendable (String) -> Void) throws -> TFContext {
         try TFInvariants.check(log: log)
-        // Always flush prior account cookies before validating the target snapshot so a missing
-        // snapshot can never leave account A's cookies in HTTPCookieStorage.shared.
-        if let currentDsid, currentDsid != dsid {
-            AccountScope.writeBack(dsid: currentDsid)
-        }
+        // Restoring consumes only the selected account's saved snapshot. A shared jar
+        // may have changed ownership while suspended; never write it into a prior account.
         AccountScope.clearSharedCookies()
         TFStoreCapture.reset()
         defer { TFStoreCapture.reset() }

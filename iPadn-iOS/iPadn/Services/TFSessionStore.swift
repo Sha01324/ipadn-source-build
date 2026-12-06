@@ -57,21 +57,21 @@ enum TFSessionStore {
         ]
     }
 
-    private static func loadAll() -> [String: StoredTFSession] {
+    private enum StorageError: Error { case unavailable }
+
+    private static func loadAll() throws -> [String: StoredTFSession] {
         var request = query()
         request[kSecReturnData as String] = true
         request[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
         let status = SecItemCopyMatching(request as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data,
-              let decoded = try? JSONDecoder().decode([String: StoredTFSession].self, from: data) else {
-            return [:]
-        }
-        return decoded
+        if status == errSecItemNotFound { return [:] }
+        guard status == errSecSuccess, let data = result as? Data else { throw StorageError.unavailable }
+        return try JSONDecoder().decode([String: StoredTFSession].self, from: data)
     }
 
-    private static func saveAll(_ map: [String: StoredTFSession]) {
-        guard let data = try? JSONEncoder().encode(map) else { return }
+    private static func saveAll(_ map: [String: StoredTFSession]) throws {
+        let data = try JSONEncoder().encode(map)
         let attributes: [String: Any] = [
             kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
@@ -80,13 +80,19 @@ enum TFSessionStore {
         if status == errSecItemNotFound {
             var item = query()
             attributes.forEach { item[$0.key] = $0.value }
-            _ = SecItemAdd(item as CFDictionary, nil)
-        }
+            guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else { throw StorageError.unavailable }
+        } else if status != errSecSuccess { throw StorageError.unavailable }
     }
 
-    static func save(session: TFSession, context: TFContext, email: String) {
-        guard !session.dsid.isEmpty, !session.id.isEmpty else { return }
-        var map = loadAll()
+    @discardableResult
+    static func save(session: TFSession, context: TFContext, email: String,
+                     read: () throws -> [String: StoredTFSession] = { try loadAll() },
+                     write: ([String: StoredTFSession]) throws -> Void = { try saveAll($0) }) -> Bool {
+        guard !session.dsid.isEmpty, !session.id.isEmpty, session.dsid == context.dsid,
+              !AppleAccount.normalizedIdentifier(email).isEmpty else { return false }
+        do {
+        // A locked/corrupt Keychain is not an empty store: never overwrite other accounts.
+        var map = try read()
         map[session.dsid] = StoredTFSession(
             dsid: session.dsid,
             email: AppleAccount.normalizedIdentifier(email),
@@ -96,16 +102,26 @@ enum TFSessionStore {
             storeFront: context.storefront,
             updatedAt: Date()
         )
-        saveAll(map)
+        try write(map)
+        return true
+        } catch { return false }
     }
 
     static func load(dsid: String, email: String = "") -> StoredTFSession? {
-        let map = loadAll()
+        guard let map = try? loadAll() else { return nil }
+        return matchingSession(in: map, dsid: dsid, email: email)
+    }
+
+    /// Pure identity check; offline fixtures never need to touch Keychain.
+    static func matchingSession(in map: [String: StoredTFSession], dsid: String, email: String) -> StoredTFSession? {
         let cleanDsid = dsid.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleanDsid.isEmpty, let direct = map[cleanDsid] {
+        let normalized = AppleAccount.normalizedIdentifier(email)
+        if !cleanDsid.isEmpty {
+            guard let direct = map[cleanDsid], direct.dsid == cleanDsid,
+                  normalized.isEmpty || AppleAccount.normalizedIdentifier(direct.email) == normalized,
+                  !direct.sessionID.isEmpty else { return nil }
             return direct
         }
-        let normalized = AppleAccount.normalizedIdentifier(email)
         guard !normalized.isEmpty else { return nil }
         return map.values
             .filter { AppleAccount.normalizedIdentifier($0.email) == normalized }
@@ -117,8 +133,9 @@ enum TFSessionStore {
         load(dsid: dsid, email: email) != nil
     }
 
-    static func delete(dsid: String, email: String = "") {
-        var map = loadAll()
+    @discardableResult
+    static func delete(dsid: String, email: String = "") -> Bool {
+        guard var map = try? loadAll() else { return false }
         var removedDsids = Set<String>()
         let cleanDsid = dsid.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanDsid.isEmpty {
@@ -138,20 +155,21 @@ enum TFSessionStore {
                 try? FileManager.default.removeItem(at: file)
             }
         }
-        saveAll(map)
+        do { try saveAll(map); return true } catch { return false }
     }
 
     /// Removes orphaned sessions, cookie jars and catalog caches for accounts that were deleted in `AccountsView`.
-    static func prune(keepingAccounts accounts: [AppleAccount]) {
+    @discardableResult
+    static func prune(keepingAccounts accounts: [AppleAccount]) -> Bool {
         let keptDsids = Set(accounts.map { $0.dsid.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
         let keptEmails = Set(accounts.map { AppleAccount.normalizedIdentifier($0.id) }.filter { !$0.isEmpty })
-        var map = loadAll()
+        guard var map = try? loadAll() else { return false }
         let removed = map.filter { dsid, entry in
             !keptDsids.contains(dsid) && !keptEmails.contains(AppleAccount.normalizedIdentifier(entry.email))
         }
         guard !removed.isEmpty else {
             if accounts.isEmpty { AccountScope.clearSharedCookies() }
-            return
+            return true
         }
         for (dsid, _) in removed {
             map.removeValue(forKey: dsid)
@@ -161,7 +179,7 @@ enum TFSessionStore {
             }
         }
         if accounts.isEmpty { AccountScope.clearSharedCookies() }
-        saveAll(map)
+        do { try saveAll(map); return true } catch { return false }
     }
 
     // MARK: - Non-Sensitive Disk Cache (Catalog + v3 App Details)

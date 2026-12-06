@@ -68,6 +68,22 @@ actual_swift = {p.relative_to(ROOT / "iPadn").as_posix() for p in (ROOT / "iPadn
 actual_swift.add("../TestFlightKit/SigningCapability.swift")
 referenced_swift = {x["path"] for x in objects.values() if x["isa"] == "PBXFileReference" and x.get("path", "").endswith(".swift") and x["path"] not in {p.name for folder in ["iPadnTests", "iPadnUITests", "iPadnLiveActivity"] for p in (ROOT / folder).glob("*.swift")}}
 check(actual_swift == referenced_swift, "Swift sources differ from project references")
+# A successful build must not silently select the TestFlight placeholder again.
+tf_packages = {key for key, value in objects.items()
+               if value.get("isa") == "XCLocalSwiftPackageReference"
+               and value.get("relativePath") == "TestFlightKit"}
+check(len(tf_packages) == 1, "TestFlightKit local package is missing")
+for target_name in ["iPadn", "iPadnTests"]:
+    target = next((value for value in objects.values()
+                   if value.get("isa") == "PBXNativeTarget" and value.get("name") == target_name), {})
+    linked = {objects.get(product, {}).get("package")
+              for product in target.get("packageProductDependencies", [])}
+    check(bool(tf_packages & linked), target_name + " does not link TestFlightKit")
+check((ROOT / "TestFlightKit/Package.swift").is_file(), "TestFlightKit package manifest is missing")
+check((ROOT / "vendor/AppleAuth/Package.swift").is_file(),
+      "Pinned AppleAuth dependency is missing; run scripts/prepare_apple_auth.py")
+check((ROOT / "iPadn/App/FeatureBuildRequirements.swift").is_file(),
+      "Required TestFlight module compile guard is missing")
 fairplay_c_compiled = any(
     objects.get(objects.get(build_id, {}).get("fileRef"), {}).get("path") == "FairPlayCore.c"
     for phase in objects.values() if phase.get("isa") == "PBXSourcesBuildPhase"

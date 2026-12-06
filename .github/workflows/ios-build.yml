@@ -83,6 +83,17 @@ jobs:
           xcodebuild -showsdks
           mkdir -p build
 
+      - name: Build pinned complete TestFlight dependency
+        timeout-minutes: 30
+        run: |
+          missing=()
+          command -v cmake >/dev/null || missing+=(cmake)
+          command -v ninja >/dev/null || missing+=(ninja)
+          command -v pkg-config >/dev/null || missing+=(pkgconf)
+          if [ ${#missing[@]} -gt 0 ]; then HOMEBREW_NO_AUTO_UPDATE=1 brew install "${missing[@]}"; fi
+          python3 scripts/prepare_apple_auth.py
+          python3 scripts/generate_project.py
+
       - name: Verify project and repository-local runtime
         run: |
           python3 scripts/assemble_runtime.py
@@ -118,7 +129,9 @@ jobs:
               'xcode': subprocess.check_output(['xcodebuild', '-version'], text=True).strip(),
               'minimum_ios': info['MinimumOSVersion'],
               'signed': False,
-              'note': 'Sign with your own tool before installing.'
+              'features': ['product-id-catalog', 'testflight-session', 'testflight-invitations'],
+              'apple_auth_source': json.loads(Path('vendor/apple-auth-lock.json').read_text())['upstream'],
+              'note': 'Sign with your own tool before installing; real-account TestFlight acceptance is not automated.'
           }, indent=2) + '\n')
           PY
 

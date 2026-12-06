@@ -463,7 +463,13 @@ final class ToolStore: ObservableObject {
             self.owned = id.flatMap { self.ownedByAccount[$0] } ?? []
             self.ownedListed = [:]
             self.updateLocalResults()
-            Task { @MainActor in self.accountChanged(to: id) }
+            Task { @MainActor in
+                #if canImport(TestFlightKit)
+                TFHomeModel.shared.handleExternalActiveAccountChange(
+                    newActiveID: id, accountStore: TFAccountStore(apple: self.apple))
+                #endif
+                self.accountChanged(to: id)
+            }
         }.store(in: &subscriptions)
         // A switch, sign-in or sign-out (not the restored account at launch).
         lastAccountID = apple.activeID
@@ -2746,6 +2752,7 @@ final class ToolStore: ObservableObject {
             try? await saveCache(ownedHistoryState, filename: LocalResources.ownedHistoryStateFilename)
         }
         #if canImport(TestFlightKit)
+        TFHomeModel.shared.invalidateDeletedAccount(email: id, dsid: removingDsid)
         TFSessionStore.delete(dsid: removingDsid, email: id)
         TFSessionStore.prune(keepingAccounts: apple.accounts)
         #endif

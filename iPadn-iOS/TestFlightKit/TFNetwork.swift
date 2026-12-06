@@ -125,16 +125,20 @@ public enum TFNet {
     /// with `connectionProxyDictionary = [:]`; on success the session sticks to direct.
     public static func data(for request: URLRequest,
                             cookieStorage: HTTPCookieStorage? = .shared,
-                            acceptCookies: Bool = true) async throws -> (Data, HTTPURLResponse) {
+                            acceptCookies: Bool = true,
+                            allowRetry: Bool = true,
+                            transport: ((URLRequest, Bool) async throws -> (Data, HTTPURLResponse))? = nil) async throws -> (Data, HTTPURLResponse) {
         let startDirect = (mode == .direct) || (mode == .auto && didBypassProxy)
+        // An injected transport keeps retry tests entirely offline, including cookie storage.
+        let execute: (Bool) async throws -> (Data, HTTPURLResponse) = { direct in
+            if let transport { return try await transport(request, direct) }
+            return try await performOnce(request, direct: direct,
+                                         cookieStorage: cookieStorage, acceptCookies: acceptCookies)
+        }
         do {
-            let (data, http) = try await performOnce(request, direct: startDirect,
-                                                     cookieStorage: cookieStorage,
-                                                     acceptCookies: acceptCookies)
-            if mode == .auto, !startDirect, (http.statusCode == 0 || http.statusCode >= 500) {
-                if let (retryData, retryHTTP) = try? await performOnce(request, direct: true,
-                                                                       cookieStorage: cookieStorage,
-                                                                       acceptCookies: acceptCookies),
+            let (data, http) = try await execute(startDirect)
+            if allowRetry, mode == .auto, !startDirect, (http.statusCode == 0 || http.statusCode >= 500) {
+                if let (retryData, retryHTTP) = try? await execute(true),
                    retryHTTP.statusCode > 0, retryHTTP.statusCode < 500 {
                     didBypassProxy = true
                     TFLog.append("net: proxy bypass（系统代理返回 \(http.statusCode)，改走直连）")
@@ -146,10 +150,8 @@ public enum TFNet {
             if error is CancellationError || (error as NSError).code == NSURLErrorCancelled || Task.isCancelled {
                 throw error
             }
-            guard mode == .auto, !startDirect else { throw error }
-            let (retryData, retryHTTP) = try await performOnce(request, direct: true,
-                                                               cookieStorage: cookieStorage,
-                                                               acceptCookies: acceptCookies)
+            guard allowRetry, mode == .auto, !startDirect else { throw error }
+            let (retryData, retryHTTP) = try await execute(true)
             didBypassProxy = true
             TFLog.append("net: proxy bypass（系统代理不可用时改走直连）")
             return (retryData, retryHTTP)
@@ -270,6 +272,11 @@ public enum TFDoh {
 public struct TFNetDiagnosis {
     public var summary: String
     public var facts: [String]
+
+    public init(summary: String, facts: [String]) {
+        self.summary = summary
+        self.facts = facts
+    }
 
     public static func bothFailed(_ failures: [String]) -> TFNetDiagnosis {
         TFNetDiagnosis(

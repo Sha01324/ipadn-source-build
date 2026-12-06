@@ -300,6 +300,10 @@ struct AppDetailView: View {
                 if store.settings.store.platform == .macOS {
                     macSection.padding(.bottom, 24)
                 }
+                AppProductIDsSection(appID: app.id, country: store.settings.store.country,
+                                     platform: store.settings.store.platform)
+                    .id("products-\(app.id)-\(store.settings.store.country)-\(store.settings.store.platform.rawValue)")
+                    .padding(.bottom, 24)
                 if !app.description.isEmpty {
                     let displayed = translatedDescription ?? app.description
                     let truncated = fullDescriptionHeight - collapsedDescriptionHeight > 2

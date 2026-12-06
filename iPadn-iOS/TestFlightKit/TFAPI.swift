@@ -59,6 +59,29 @@ public enum TFAPI {
         return TFSession(id: sessionID, dsid: dsid, account: account, baseHeaders: context.headers)
     }
 
+    // MARK: - Public invitation enrollment
+
+    /// Source: yuichydev/TestflightAutoJoin, AutoJoinTF.js (blob f366970b99799b76462cf8774ba26c1ebec5621e).
+    /// Caller must obtain explicit confirmation for this account and invitation first.
+    /// This is a single mutation, never automatically retried.
+    public static func acceptInvitation(code: String, session: TFSession,
+                                        log: @escaping @Sendable (String) -> Void) async throws {
+        guard code.count == 8, code.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }),
+              !session.id.isEmpty, !session.account.isEmpty,
+              session.account.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }) else {
+            throw TFError.malformed("测试链接或当前 TestFlight 账号无效，请重新连接")
+        }
+        let path = "/v3/accounts/\(session.account)/ru/\(code)/accept"
+        // Do not log the invitation, account ID, response body or bearer headers.
+        let data = try await signedRequest(path: path, method: "POST", session: session, allowRetry: false, log: { _ in })
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let payload = root["data"] as? [String: Any],
+              firstString(in: payload, keys: ["name"]) != nil else {
+            throw TFError.malformed("Apple 未确认加入成功，请刷新测试列表核实；不要重复提交")
+        }
+        log("invitation: Apple confirmed acceptance")
+    }
+
     // MARK: - catalog
 
     public static func catalog(session: TFSession,
@@ -817,12 +840,19 @@ public enum TFAPI {
 
     private static func signedGET(path: String, session: TFSession,
                                   log: @escaping @Sendable (String) -> Void) async throws -> Data {
+        try await signedRequest(path: path, method: "GET", session: session, log: log)
+    }
+
+    private static func signedRequest(path: String, method: String, session: TFSession,
+                                      allowRetry: Bool = true,
+                                      log: @escaping @Sendable (String) -> Void) async throws -> Data {
         // SHA1(sessionId + requestId + dsid + salt), lowercase hex, and the same request
         // id must also travel in `X-Request-Id` — without that header the service cannot
         // verify the digest and answers 401 no matter how correct the rest is.
         let requestID = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         var request = URLRequest(url: URL(string: TFConstants.host + path)!)
-        request.httpMethod = "GET"
+        request.httpMethod = method
+        if method == "POST" { request.httpBody = Data() }
         request.setValue(TFConstants.agent, forHTTPHeaderField: "User-Agent")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -834,10 +864,10 @@ public enum TFAPI {
         for key in ["X-Apple-AMD-M", "X-Apple-Store-Front", "X-Apple-Device-Model", "X-Apple-TA-Device"] {
             if let value = session.baseHeaders[key] { request.setValue(value, forHTTPHeaderField: key) }
         }
-        log("GET " + (request.url?.absoluteString ?? path) + " · digest ok · req "
+        log(method + " " + (request.url?.absoluteString ?? path) + " · digest ok · req "
             + String(requestID.count) + " hex")
 
-        let (data, response) = try await send(request)
+        let (data, response) = try await send(request, allowRetry: allowRetry)
         try ensure(response, data: data, path: path)
         return data
     }
@@ -855,10 +885,10 @@ public enum TFAPI {
 
     // MARK: - transport
 
-    private static func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    private static func send(_ request: URLRequest, allowRetry: Bool = true) async throws -> (Data, HTTPURLResponse) {
         var request = request
         request.timeoutInterval = 30
-        return try await TFNet.data(for: request, cookieStorage: .shared, acceptCookies: true)
+        return try await TFNet.data(for: request, cookieStorage: .shared, acceptCookies: true, allowRetry: allowRetry)
     }
 
     private static func ensure(_ response: HTTPURLResponse, data: Data, path: String) throws {

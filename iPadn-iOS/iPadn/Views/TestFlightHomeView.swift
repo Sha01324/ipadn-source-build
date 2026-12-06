@@ -54,6 +54,10 @@ struct TestFlightHomeView: View {
     @State private var copiedDirectDomains = false
     @State private var expandIncompatible = true
     @State private var expandPreviouslyTested = true
+    @State private var showingInvitationInput = false
+    @State private var invitationText = ""
+    @State private var pendingInvitation: TFInvitation?
+    @State private var invitationError = ""
 
     private enum SwitchTarget: Equatable {
         case account(TFAccountIdentity)
@@ -89,6 +93,28 @@ struct TestFlightHomeView: View {
 
     var body: some View {
         List {
+            Section {
+                Button {
+                    invitationError = ""
+                    guard model.isSignedIn else {
+                        invitationError = "请先连接当前账号的 TestFlight，再加入测试。"
+                        return
+                    }
+                    showingInvitationInput = true
+                } label: {
+                    Label("通过测试链接加入", systemImage: "link.badge.plus")
+                }
+                .accessibilityIdentifier("tf.join.link")
+                .disabled(model.isJoiningInvitation)
+                if model.isJoiningInvitation { ProgressView("正在加入测试…") }
+                if let warning = model.persistenceWarning { InlineIssue(message: AppText.text(warning)) }
+                if let message = model.invitationMessage {
+                    Text(verbatim: message).font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+            if !invitationError.isEmpty {
+                Section { Text(verbatim: invitationError).foregroundStyle(.red) }
+            }
             if model.dsidConflict {
                 Section {
                     InlineIssue(message: AppText.text("检测到账号标识与商店记录不一致，本次 TestFlight 会话已隔离运行，原有账号记录未修改。"))
@@ -121,6 +147,9 @@ struct TestFlightHomeView: View {
                 }
             }
 
+            if model.pageState == .readyToSignIn {
+                readyCompactSection
+            }
             if model.pageState == .networkBlocked, let diagnosis = model.networkDiagnosis {
                 networkBlockedSection(diagnosis)
             }
@@ -143,11 +172,7 @@ struct TestFlightHomeView: View {
             case .customSignIn:
                 customSignInSection
             case .readyToSignIn:
-                if !model.apps.isEmpty {
-                    catalogSection
-                } else {
-                    readyCompactSection
-                }
+                if !model.apps.isEmpty { catalogSection }
             case .authFailed, .networkBlocked:
                 if !model.apps.isEmpty {
                     catalogSection
@@ -156,12 +181,17 @@ struct TestFlightHomeView: View {
                 }
             case let .authenticating(stageText):
                 authenticatingSection(stageText)
-            case .catalogReady, .catalogEmpty, .sessionExpired:
-                if model.apps.isEmpty {
-                    emptyCatalogSection
-                } else {
-                    catalogSection
+            case .catalogReady, .catalogEmpty:
+                if model.apps.isEmpty { emptyCatalogSection } else { catalogSection }
+            case .sessionExpired:
+                if !model.apps.isEmpty { catalogSection }
+            case .catalogUnavailable:
+                Section {
+                    InlineIssue(message: AppText.text("暂时无法读取测试列表；这不代表没有测试项目。已有缓存仅供参考。")) {
+                        model.retryRestoration(storeAccountDsid: selectedAppleAccount?.dsid ?? "")
+                    }
                 }
+                if !model.apps.isEmpty { catalogSection }
             }
         }
         .toolPage()
@@ -254,6 +284,34 @@ struct TestFlightHomeView: View {
                 pendingSwitchTarget = nil
                 applyAccountSwitch(target)
             }
+        }
+        .alert("通过测试链接加入", isPresented: $showingInvitationInput) {
+            TextField("https://testflight.apple.com/join/XXXXXXXX", text: $invitationText)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .keyboardType(.URL)
+            Button("下一步") {
+                if let invitation = TFInvitation(invitationText) {
+                    pendingInvitation = invitation
+                    invitationText = ""
+                } else {
+                    invitationError = "请输入完整的 Apple TestFlight 公开测试链接（8 位邀请码），不支持其他网站或附加参数。"
+                }
+            }
+            Button("取消", role: .cancel) { invitationText = "" }
+        } message: {
+            Text("仅校验链接，不会自动加入测试。")
+        }
+        .actionConfirmation(
+            isPresented: Binding(get: { pendingInvitation != nil },
+                                 set: { if !$0 { pendingInvitation = nil } }),
+            title: "确认加入此 TestFlight 测试？",
+            message: "将使用当前已连接账号 \(TFHomeModel.mask(model.email)) 加入此测试。此操作会更改该账号的测试项目；不会自动下载或安装。",
+            confirmTitle: "确认加入测试"
+        ) {
+            guard let invitation = pendingInvitation else { return }
+            pendingInvitation = nil
+            model.acceptInvitation(invitation)
         }
         .task {
             model.bootstrapIfNeeded(using: accountStore)
@@ -352,9 +410,9 @@ struct TestFlightHomeView: View {
         Section {
             EmptyState(
                 title: "连接 TestFlight",
-                message: "将复用当前 iPadn 账号凭据建立持久化会话，验证一次后无需重复登录。",
+                message: "复用当前 iPadn 账号凭据；仅在 Apple 要求时输入验证码。有效会话会安全保存并在下次恢复，失效后需重新验证。",
                 symbol: "airplane",
-                actionTitle: "验证并连接 TestFlight",
+                actionTitle: "连接 TestFlight",
                 action: { model.start(storeAccountDsid: selectedAppleAccount?.dsid ?? "") }
             )
         }
@@ -960,6 +1018,7 @@ final class TFHomeModel: ObservableObject {
         case authenticating(String)
         case catalogReady
         case catalogEmpty
+        case catalogUnavailable
         case sessionExpired
         case networkBlocked
         case authFailed(String, AuthFailureKind)
@@ -968,6 +1027,9 @@ final class TFHomeModel: ObservableObject {
     @Published var email = ""
     @Published var password = ""
     @Published var code = ""
+    @Published private(set) var isJoiningInvitation = false
+    @Published private(set) var invitationMessage: String?
+    private var invitationTask: Task<Void, Never>?
     @Published var phase: Phase = .idle
     @Published var pageState: PageState = .readyToSignIn
     @Published var needsPhoneSelection = false
@@ -987,6 +1049,7 @@ final class TFHomeModel: ObservableObject {
     @Published private(set) var activeDownloads: [TFActiveDownloadItem] = []
     @Published var networkDiagnosis: TFNetDiagnosis?
     @Published var proxyBypassed = false
+    @Published var persistenceWarning: String?
     @Published var dnsPathSummary = "-"
     @Published var iconFiles: [String: URL] = [:]
     @Published var iconColors: [String: TFIconColors] = [:]
@@ -1057,6 +1120,50 @@ final class TFHomeModel: ObservableObject {
 
     var needsForegroundBackgroundKeepAlive: Bool {
         hasBusyDownloads && (!foregroundFallbackAppIDs.isEmpty || TFNet.mode == .direct || TFTransfer.preferForegroundSession)
+    }
+
+    /// Called only by the confirmation button; parsing/opening links never reaches here.
+    func acceptInvitation(_ invitation: TFInvitation) {
+        guard isSignedIn, phase == .idle, !isJoiningInvitation, let session else {
+            invitationMessage = "请先连接当前账号的 TestFlight。"
+            return
+        }
+        let epoch = accountEpoch
+        isJoiningInvitation = true
+        invitationMessage = nil
+        invitationTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.accountEpoch == epoch { self.isJoiningInvitation = false }
+            }
+            do {
+                try Task.checkCancellation()
+                try await TFAPI.acceptInvitation(code: invitation.code, session: session, log: { _ in })
+                guard !Task.isCancelled, self.accountEpoch == epoch else { return }
+                self.invitationMessage = "已加入测试。正在刷新测试列表。"
+                await self.refreshCatalog(force: true)
+            } catch {
+                guard !Task.isCancelled, self.accountEpoch == epoch else { return }
+                if self.isSessionExpiredError(error) {
+                    self.pageState = .sessionExpired
+                    self.invitationMessage = "TestFlight 会话已失效，请重新连接后再确认加入。"
+                } else if case TFError.http(let status, _, _) = error, status == 404 || status == 410 {
+                    self.invitationMessage = "测试链接不存在或已停止接受测试。"
+                } else if case TFError.http(let status, _, _) = error, status == 409 {
+                    self.invitationMessage = "测试名额已满，或该账号已经加入。请刷新测试列表核实。"
+                } else {
+                    // A transport failure may happen after Apple accepted the mutation.
+                    self.invitationMessage = "未能确认加入结果，请先刷新测试列表核实；不会自动重试。"
+                }
+            }
+        }
+    }
+
+    private func cancelInvitation() {
+        invitationTask?.cancel()
+        invitationTask = nil
+        isJoiningInvitation = false
+        invitationMessage = nil
     }
 
     func recentTerminalOutcome(for appID: String) -> TerminalOutcome? {
@@ -1140,7 +1247,7 @@ final class TFHomeModel: ObservableObject {
 
         if bootstrapped {
             if (pageState == .noAccount || email.isEmpty),
-               let active = accountStore.apple.active ?? accountStore.apple.accounts.first {
+               let active = accountStore.apple.active {
                 switchToAccount(email: active.id, password: active.password, storeAccountDsid: active.dsid)
                 return
             }
@@ -1164,14 +1271,13 @@ final class TFHomeModel: ObservableObject {
         #else
         let picked: AppleAccount? = nil
         #endif
-        let remembered = TFSessionStore.lastAccountEmail.flatMap { accountStore.account(for: $0) }
         let roster = accountStore.apple.accounts
             .map { TFHomeModel.mask($0.id) }
             .joined(separator: " ")
         accountRosterSummary = "accounts: " + (roster.isEmpty ? "-" : roster)
         accountSummary = accountRosterSummary
 
-        if let account = picked ?? remembered ?? accountStore.apple.active ?? accountStore.apple.accounts.first {
+        if let account = picked ?? accountStore.apple.active {
             email = account.id
             password = account.password
             TFSessionStore.lastAccountEmail = account.id
@@ -1191,7 +1297,16 @@ final class TFHomeModel: ObservableObject {
     }
 
     func handleExternalActiveAccountChange(newActiveID: String?, accountStore: TFAccountStore) {
-        guard bootstrapped, let newActiveID, !newActiveID.isEmpty else { return }
+        guard bootstrapped else { return }
+        guard let newActiveID, !newActiveID.isEmpty else {
+            if !isUsingCustomSignIn && !email.isEmpty {
+                clearPersistedSession(storeAccountDsid: session?.dsid ?? "")
+                switchToAccount(email: "", password: "", storeAccountDsid: "", custom: true)
+                isUsingCustomSignIn = false
+                pageState = .noAccount
+            }
+            return
+        }
         let normalizedNew = AppleAccount.normalizedIdentifier(newActiveID)
         let normalizedCurrent = AppleAccount.normalizedIdentifier(email)
         guard normalizedNew != normalizedCurrent else {
@@ -1211,6 +1326,7 @@ final class TFHomeModel: ObservableObject {
                          storeAccountDsid: String, custom: Bool = false) {
         let previousDsid = session?.dsid
         accountEpoch += 1
+        cancelInvitation()
         cancelAllDownloads()
         cancelSignIn()
         restoreTask?.cancel()
@@ -1236,14 +1352,16 @@ final class TFHomeModel: ObservableObject {
         dsidConflict = false
         externalActiveSwitchEmail = nil
         networkDiagnosis = nil
+        // Clear even when the target has no stored session or no AMD-M header.
+        // Saved wire-cookie snapshots are already account-scoped; do not copy the shared jar.
+        AccountScope.clearSharedCookies()
+        TFStoreCapture.reset()
 
+        persistenceWarning = nil
         email = newEmail
         password = newPassword
         isUsingCustomSignIn = custom || newEmail.isEmpty
         if custom || newEmail.isEmpty {
-            if let previousDsid { AccountScope.writeBack(dsid: previousDsid) }
-            AccountScope.clearSharedCookies()
-            TFStoreCapture.reset()
             pageState = .customSignIn
             return
         }
@@ -1254,9 +1372,29 @@ final class TFHomeModel: ObservableObject {
                           previousDsid: previousDsid, allowAutoSignIn: false)
     }
 
+    func invalidateDeletedAccount(email deletedEmail: String, dsid deletedDsid: String) {
+        guard AppleAccount.normalizedIdentifier(email) == AppleAccount.normalizedIdentifier(deletedEmail),
+              !AppleAccount.normalizedIdentifier(deletedEmail).isEmpty else { return }
+        clearPersistedSession(storeAccountDsid: deletedDsid)
+        email = ""
+        password = ""
+        isUsingCustomSignIn = false
+        pageState = .noAccount
+    }
+
+    func retryRestoration(storeAccountDsid: String) {
+        guard phase == .idle, !isRestoringSilently, !isRefreshingCatalog else { return }
+        if session != nil {
+            Task { await refreshCatalog(force: true) }
+        } else {
+            hydrateAndRestore(email: email, storeAccountDsid: storeAccountDsid, allowAutoSignIn: false)
+        }
+    }
+
     func clearPersistedSession(storeAccountDsid: String) {
         let dsid = session?.dsid ?? storeAccountDsid
         accountEpoch += 1
+        cancelInvitation()
         TFSessionStore.delete(dsid: dsid, email: email)
         AccountScope.clearSharedCookies()
         TFStoreCapture.reset()
@@ -1275,6 +1413,7 @@ final class TFHomeModel: ObservableObject {
         rows = [:]
         dsidTail = ""
         dsidConflict = false
+        persistenceWarning = nil
         pageState = .readyToSignIn
         append("已清除当前账号的 TestFlight 持久会话")
     }
@@ -1379,9 +1518,7 @@ final class TFHomeModel: ObservableObject {
                             guard self.accountEpoch == epoch else { return }
                             self.session = candidateSession
                             self.context = rebuiltContext
-                            if case .authenticating = self.pageState {
-                                self.pageState = self.apps.isEmpty ? .catalogEmpty : .catalogReady
-                            }
+                            self.pageState = .catalogUnavailable
                         }
                         return
                     }
@@ -1395,7 +1532,8 @@ final class TFHomeModel: ObservableObject {
                         guard !Task.isCancelled else { return }
                         await MainActor.run {
                             guard self.accountEpoch == epoch else { return }
-                            TFSessionStore.save(session: freshSession, context: ctx, email: email)
+                            let persisted = TFSessionStore.save(session: freshSession, context: ctx, email: email)
+                            self.persistenceWarning = persisted ? nil : "本次连接可用，但会话未能保存到钥匙串，重启后可能需要重新验证。"
                             self.applyCatalogSuccess(
                                 catalog: catalog,
                                 session: freshSession,
@@ -1414,11 +1552,9 @@ final class TFHomeModel: ObservableObject {
                         if !isSessionExpiredError(error) {
                             await MainActor.run {
                                 guard self.accountEpoch == epoch else { return }
-                                self.session = candidateSession
+                                self.session = nil
                                 self.context = ctx
-                                if case .authenticating = self.pageState {
-                                    self.pageState = self.apps.isEmpty ? .catalogEmpty : .catalogReady
-                                }
+                                self.pageState = .catalogUnavailable
                             }
                             return
                         }
@@ -1433,7 +1569,7 @@ final class TFHomeModel: ObservableObject {
                     if allowAutoSignIn {
                         self.triggerControlledAutoSignInIfEligible(storeAccountDsid: storeAccountDsid)
                     } else {
-                        self.pageState = self.apps.isEmpty ? .readyToSignIn : .sessionExpired
+                        self.pageState = .sessionExpired
                     }
                 }
             }
@@ -1602,7 +1738,8 @@ final class TFHomeModel: ObservableObject {
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
                     guard let self, self.accountEpoch == epoch else { return }
-                    TFSessionStore.save(session: session, context: context, email: email)
+                    let persisted = TFSessionStore.save(session: session, context: context, email: email)
+                    self.persistenceWarning = persisted ? nil : "本次连接可用，但会话未能保存到钥匙串，重启后可能需要重新验证。"
                     self.applyCatalogSuccess(
                         catalog: catalog,
                         session: session,
@@ -1610,7 +1747,9 @@ final class TFHomeModel: ObservableObject {
                         storeAccountDsid: storeAccountDsid,
                         log: append
                     )
-                    self.append("完成：\(catalog.count) 个 App（会话已持久化）")
+                    self.append(persisted
+                        ? "已连接 TestFlight，会话已保存；有效期间重开可直接恢复。"
+                        : "已连接 TestFlight，但会话保存失败；本次仍可使用。")
                 }
 
                 #if DEBUG
@@ -1721,6 +1860,8 @@ final class TFHomeModel: ObservableObject {
                   !(error is CancellationError), (error as NSError).code != NSURLErrorCancelled else { return }
             if isSessionExpiredError(error) {
                 pageState = .sessionExpired
+            } else {
+                pageState = .catalogUnavailable
             }
             append("刷新失败：" + TFLogin.shortDescription(error))
         }
