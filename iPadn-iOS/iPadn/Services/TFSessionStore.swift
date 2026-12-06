@@ -135,6 +135,7 @@ enum TFSessionStore {
 
     @discardableResult
     static func delete(dsid: String, email: String = "") -> Bool {
+        removeDetailCache(dsid: dsid)
         guard var map = try? loadAll() else { return false }
         var removedDsids = Set<String>()
         let cleanDsid = dsid.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -151,6 +152,7 @@ enum TFSessionStore {
         }
         for removed in removedDsids {
             AccountScope.remove(dsid: removed)
+            removeDetailCache(dsid: removed)
             if let file = catalogFile(dsid: removed) {
                 try? FileManager.default.removeItem(at: file)
             }
@@ -174,6 +176,7 @@ enum TFSessionStore {
         for (dsid, _) in removed {
             map.removeValue(forKey: dsid)
             AccountScope.remove(dsid: dsid)
+            removeDetailCache(dsid: dsid)
             if let file = catalogFile(dsid: dsid) {
                 try? FileManager.default.removeItem(at: file)
             }
@@ -210,9 +213,21 @@ enum TFSessionStore {
         return cacheDirectory().appendingPathComponent("catalog-\(safe).json")
     }
 
-    private static func detailFile(appID: String) -> URL? {
-        guard let safe = safePathComponent(appID) else { return nil }
-        return cacheDirectory().appendingPathComponent("detail-\(safe).json")
+    private static func detailDirectory(dsid: String, cacheRoot: URL?) -> URL? {
+        guard let safe = safeDigits(dsid) else { return nil }
+        return (cacheRoot ?? cacheDirectory()).appendingPathComponent("details-\(safe)", isDirectory: true)
+    }
+
+    private static func detailFile(appID: String, dsid: String, cacheRoot: URL?) -> URL? {
+        guard let safe = safePathComponent(appID),
+              let directory = detailDirectory(dsid: dsid, cacheRoot: cacheRoot) else { return nil }
+        return directory.appendingPathComponent("detail-\(safe).json")
+    }
+
+    /// No fallback to legacy global details: availability/build access belongs to one account.
+    static func removeDetailCache(dsid: String, cacheRoot: URL? = nil) {
+        guard let directory = detailDirectory(dsid: dsid, cacheRoot: cacheRoot) else { return }
+        try? FileManager.default.removeItem(at: directory)
     }
 
     static func saveCatalog(_ apps: [TFBetaApp], dsid: String) {
@@ -235,13 +250,17 @@ enum TFSessionStore {
         loadCachedCatalog(dsid: dsid) ?? []
     }
 
-    static func saveDetail(_ detail: TFAppDetail) {
-        guard let file = detailFile(appID: detail.appID), let data = try? JSONEncoder().encode(detail) else { return }
-        try? data.write(to: file, options: .atomic)
+    static func saveDetail(_ detail: TFAppDetail, dsid: String, cacheRoot: URL? = nil) {
+        guard let file = detailFile(appID: detail.appID, dsid: dsid, cacheRoot: cacheRoot),
+              let data = try? JSONEncoder().encode(detail) else { return }
+        do {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: file, options: .atomic)
+        } catch { return }
     }
 
-    static func loadDetail(appID: String) -> TFAppDetail? {
-        guard let file = detailFile(appID: appID),
+    static func loadDetail(appID: String, dsid: String, cacheRoot: URL? = nil) -> TFAppDetail? {
+        guard let file = detailFile(appID: appID, dsid: dsid, cacheRoot: cacheRoot),
               let data = try? Data(contentsOf: file),
               let detail = try? JSONDecoder().decode(TFAppDetail.self, from: data) else {
             return nil

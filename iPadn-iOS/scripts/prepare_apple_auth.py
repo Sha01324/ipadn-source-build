@@ -109,6 +109,27 @@ def patch_curl_ios(source: Path):
     scoped = '  if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")\n' + old + '  endif()\n'
     cmake.write_text(replace_once(text, old, scoped, "curl iOS CoreServices lookup"))
 
+def finalize_package_archives(package: Path, extra_notices):
+    """Keep both redistributable archives complete after merging static dependencies."""
+    licenses = package / "Licenses"; licenses.mkdir(exist_ok=True)
+    shared_licenses = package.parent / "licenses"; shared_licenses.mkdir(exist_ok=True)
+    for src, name in extra_notices:
+        if not src.is_file(): raise RuntimeError(f"Missing upstream license: {src}")
+        shutil.copy2(src, licenses / name)
+        shutil.copy2(src, shared_licenses / name)
+    with zipfile.ZipFile(package.parent / "AppleAuth.zip", "w", zipfile.ZIP_DEFLATED) as archive:
+        for item in sorted(package.rglob("*")):
+            if item.is_file(): archive.write(item, Path("AppleAuth") / item.relative_to(package))
+    framework = package.parent / "apple_auth.xcframework"
+    if not framework.is_dir(): raise RuntimeError("Missing built XCFramework for packaging")
+    with zipfile.ZipFile(package.parent / "apple_auth.xcframework.zip", "w", zipfile.ZIP_DEFLATED) as archive:
+        for item in sorted(framework.rglob("*")):
+            if item.is_file(): archive.write(item, item.relative_to(package.parent))
+        for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+            archive.write(package.parent / name, name)
+        for item in sorted(shared_licenses.rglob("*")):
+            if item.is_file(): archive.write(item, item.relative_to(package.parent))
+
 def build_dep(name: str, src: Path, prefix: Path, sdk: str, arch: str, deploy: str, extra=()):
     bld = prefix.parent / (name + "-build")
     args = ["cmake", "-S", src, "-B", bld, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
@@ -217,17 +238,10 @@ def prepare(args):
         '.linkedFramework("Security"), .linkedFramework("SystemConfiguration")',
         "Swift package system links")
     package_file.write_text(package_text)
-    # Preserve notices for every statically bundled implementation.
-    licenses = package / "Licenses"; licenses.mkdir(exist_ok=True)
-    for src, name in ((curl_src / "COPYING", "curl-COPYING.txt"),
-                      (zip_src / "LICENSE", "libzip-LICENSE.txt"),
-                      (lzfse_src / "LICENSE", "LZFSE-LICENSE.txt")):
-        if not src.is_file(): raise RuntimeError(f"Missing upstream license: {src}")
-        shutil.copy2(src, licenses / name)
-    package_zip = package.parent / "AppleAuth.zip"
-    with zipfile.ZipFile(package_zip, "w", zipfile.ZIP_DEFLATED) as archive:
-        for item in sorted(package.rglob("*")):
-            if item.is_file(): archive.write(item, Path("AppleAuth") / item.relative_to(package))
+    # Preserve notices in the consumed Swift package and independent XCFramework ZIP.
+    finalize_package_archives(package, ((curl_src / "COPYING", "curl-COPYING.txt"),
+                                       (zip_src / "LICENSE", "libzip-LICENSE.txt"),
+                                       (lzfse_src / "LICENSE", "LZFSE-LICENSE.txt")))
     sums=[]
     install_package(package, lock, work, subprocess.check_output(["xcodebuild", "-version"], text=True).splitlines())
     for p in sorted((work / "package").rglob("*.zip")):

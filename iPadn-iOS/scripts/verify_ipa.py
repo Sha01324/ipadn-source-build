@@ -144,8 +144,14 @@ with zipfile.ZipFile(ipa) as archive:
         prefix + 'RevealAnimations/NOTICE.txt',
         prefix + 'SAPRuntime/Go-BSD-3-Clause.txt',
         prefix + 'SAPRuntime/LGPL-2.0.txt',
+        prefix + 'AppleAuth-Licenses/LICENSE',
+        prefix + 'AppleAuth-Licenses/THIRD_PARTY_NOTICES.md',
+        prefix + 'AppleAuth-Licenses/curl-COPYING.txt',
+        prefix + 'AppleAuth-Licenses/libzip-LICENSE.txt',
+        prefix + 'AppleAuth-Licenses/LZFSE-LICENSE.txt',
     ]:
         assert required_notice in namelist, 'Missing third-party license notice in IPA: ' + required_notice
+        assert archive.getinfo(required_notice).file_size > 0, 'Empty third-party notice in IPA: ' + required_notice
 
     executable = archive.read(prefix + info['CFBundleExecutable'])
     assert b'fp_decrypt_file' in executable, 'FairPlayCore C symbol missing (fp_decrypt_file)'
@@ -218,7 +224,7 @@ report = {
     'high_refresh_rate': bool(info.get('CADisableMinimumFrameDurationOnPhone')),
     'checks': ['ZIP CRC integrity', 'iPadn identity', 'phone/pad primary and alternate icon metadata',
                'vendored runtime SHA-256 (bijective)', 'secret and binary scan clean',
-               'third-party license notices (ZIPFoundation, RevealAnimations, SAPRuntime BSD/LGPL)',
+               'third-party license notices (ZIPFoundation, RevealAnimations, SAPRuntime BSD/LGPL, AppleAuth/curl/libzip/LZFSE)',
                'FairPlayCore C core linked',
                'no provisioning profile or signing envelope',
                'lite mode (LiveActivity stripped)' if args.lite else 'standard mode',

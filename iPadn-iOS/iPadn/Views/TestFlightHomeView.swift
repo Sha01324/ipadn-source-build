@@ -107,7 +107,7 @@ struct TestFlightHomeView: View {
                 .accessibilityIdentifier("tf.join.link")
                 .disabled(model.isJoiningInvitation)
                 if model.isJoiningInvitation { ProgressView("正在加入测试…") }
-                if let warning = model.persistenceWarning { InlineIssue(message: AppText.text(warning)) }
+                if let warning = model.persistenceWarning { InlineIssue(message: warning) }
                 if let message = model.invitationMessage {
                     Text(verbatim: message).font(.footnote).foregroundStyle(.secondary)
                 }
@@ -1103,6 +1103,7 @@ final class TFHomeModel: ObservableObject {
     private var awaitingPhoneSelection = false
     private var lastPhoneSheetDismissedAt: Date = .distantPast
     private var task: Task<Void, Never>?
+    private var signInRunID: UUID?
 
     private init() {}
 
@@ -1433,7 +1434,7 @@ final class TFHomeModel: ObservableObject {
             dsidTail = String(targetDsid.suffix(4))
             if !cachedApps.isEmpty {
                 loadProducts()
-                hydrateCachedDetailsAndIcons(for: cachedApps)
+                hydrateCachedDetailsAndIcons(for: cachedApps, dsid: targetDsid)
             }
             if stored != nil {
                 pageState = cachedApps.isEmpty ? .catalogEmpty : .catalogReady
@@ -1535,7 +1536,7 @@ final class TFHomeModel: ObservableObject {
                         await MainActor.run {
                             guard self.accountEpoch == epoch else { return }
                             let persisted = TFSessionStore.save(session: freshSession, context: ctx, email: email)
-                            self.persistenceWarning = persisted ? nil : "本次连接可用，但会话未能保存到钥匙串，重启后可能需要重新验证。"
+                            self.persistenceWarning = persisted ? nil : AppText.text("本次连接可用，但会话未能保存到钥匙串，重启后可能需要重新验证。")
                             self.applyCatalogSuccess(
                                 catalog: catalog,
                                 session: freshSession,
@@ -1610,7 +1611,7 @@ final class TFHomeModel: ObservableObject {
         self.lastSyncedAt[session.dsid] = Date()
         TFSessionStore.saveCatalog(sorted, dsid: session.dsid)
         self.loadProducts()
-        self.hydrateCachedDetailsAndIcons(for: sorted)
+        self.hydrateCachedDetailsAndIcons(for: sorted, dsid: session.dsid)
         self.scheduleDetailAndIconFetch(for: sorted, session: session, force: false, log: log)
     }
 
@@ -1618,6 +1619,8 @@ final class TFHomeModel: ObservableObject {
 
     func start(storeAccountDsid: String = "") {
         guard phase == .idle else { return }
+        let runID = UUID()
+        signInRunID = runID
         restoreTask?.cancel()
         task?.cancel()
         detailTask?.cancel()
@@ -1658,21 +1661,21 @@ final class TFHomeModel: ObservableObject {
         let epoch = accountEpoch
         let relay = TFLogin.CodeRelay { [weak self] in
             Task { @MainActor in
-                guard let self, self.accountEpoch == epoch, self.phase == .working else { return }
+                guard let self, self.accountEpoch == epoch, self.signInRunID == runID, self.phase == .working else { return }
                 self.awaitingCodeInput = true
                 self.isSubmittingCode = false
                 let elapsed = Date().timeIntervalSince(self.lastPhoneSheetDismissedAt)
                 if elapsed < 0.45 {
                     let waitNs = UInt64((0.45 - elapsed) * 1_000_000_000)
                     try? await Task.sleep(nanoseconds: waitNs)
-                    guard self.accountEpoch == epoch, self.phase == .working, self.awaitingCodeInput else { return }
+                    guard self.accountEpoch == epoch, self.signInRunID == runID, self.phase == .working, self.awaitingCodeInput else { return }
                 }
                 self.needsCode = true
             }
         }
         let phoneRelay = TFLogin.PhoneRelay { [weak self] phones in
             Task { @MainActor in
-                guard let self, self.accountEpoch == epoch, self.phase == .working else { return }
+                guard let self, self.accountEpoch == epoch, self.signInRunID == runID, self.phase == .working else { return }
                 self.trustedPhones = phones
                 self.awaitingPhoneSelection = true
                 self.needsPhoneSelection = true
@@ -1684,9 +1687,9 @@ final class TFHomeModel: ObservableObject {
 
         task = Task { [weak self] in
             let append: @Sendable (String) -> Void = { line in
-                TFLog.append(line)
                 Task { @MainActor in
-                    guard let self, self.accountEpoch == epoch else { return }
+                    guard let self, self.accountEpoch == epoch, self.signInRunID == runID else { return }
+                    TFLog.append(line)
                     self.push(line)
                 }
             }
@@ -1696,7 +1699,7 @@ final class TFHomeModel: ObservableObject {
             let (gsaDNS, tfDNS, reachability) = await (gsaDNSFuture, tfDNSFuture, reachabilityFuture)
             guard !Task.isCancelled else { return }
             let stillActive = await MainActor.run { () -> Bool in
-                guard let self, self.accountEpoch == epoch else { return false }
+                guard let self, self.accountEpoch == epoch, self.signInRunID == runID else { return false }
                 self.dnsPathSummary = gsaDNS == tfDNS ? gsaDNS : "GSA: \(gsaDNS) · TF: \(tfDNS)"
                 self.probe = reachability
                 self.pageState = .authenticating(AppText.text("登录 Apple 账号…"))
@@ -1711,7 +1714,7 @@ final class TFHomeModel: ObservableObject {
                     phoneRelay: phoneRelay,
                     onChallenge: { [weak self] channel in
                         Task { @MainActor in
-                            guard let self, self.accountEpoch == epoch else { return }
+                            guard let self, self.accountEpoch == epoch, self.signInRunID == runID else { return }
                             self.verificationChannel = channel
                         }
                     },
@@ -1719,7 +1722,7 @@ final class TFHomeModel: ObservableObject {
                 )
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
-                    guard let self, self.accountEpoch == epoch else { return }
+                    guard let self, self.accountEpoch == epoch, self.signInRunID == runID else { return }
                     self.awaitingPhoneSelection = false
                     self.needsPhoneSelection = false
                     self.awaitingCodeInput = false
@@ -1730,7 +1733,7 @@ final class TFHomeModel: ObservableObject {
                 let session = try await TFAPI.authenticate(context: context, log: append)
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
-                    guard let self, self.accountEpoch == epoch else { return }
+                    guard let self, self.accountEpoch == epoch, self.signInRunID == runID else { return }
                     self.dsidTail = String(session.dsid.suffix(4))
                     self.dsidConflict = TFAccountStore.hasDSIDConflict(storeDsid: storeAccountDsid, petDsid: session.dsid)
                     self.proxyBypassed = TFNet.didBypassProxy
@@ -1739,9 +1742,9 @@ final class TFHomeModel: ObservableObject {
                 let catalog = try await TFAPI.catalog(session: session, log: append)
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
-                    guard let self, self.accountEpoch == epoch else { return }
+                    guard let self, self.accountEpoch == epoch, self.signInRunID == runID else { return }
                     let persisted = TFSessionStore.save(session: session, context: context, email: email)
-                    self.persistenceWarning = persisted ? nil : "本次连接可用，但会话未能保存到钥匙串，重启后可能需要重新验证。"
+                    self.persistenceWarning = persisted ? nil : AppText.text("本次连接可用，但会话未能保存到钥匙串，重启后可能需要重新验证。")
                     self.applyCatalogSuccess(
                         catalog: catalog,
                         session: session,
@@ -1757,19 +1760,22 @@ final class TFHomeModel: ObservableObject {
                 #if DEBUG
                 if let wanted = await MainActor.run(body: { self?.autoBundle }) {
                     await MainActor.run {
-                        guard let self, self.accountEpoch == epoch else { return }
+                        guard let self, self.accountEpoch == epoch, self.signInRunID == runID else { return }
                         let match = self.apps.first { $0.name.localizedCaseInsensitiveContains(wanted) }
                             ?? self.apps.first { $0.id == wanted }
                         if let match { self.start(match) }
                     }
                 }
-                if let bundle = await MainActor.run(body: { self?.autoInstall }) {
+                if let bundle = await MainActor.run(body: { () -> String? in
+                    guard let self, self.accountEpoch == epoch, self.signInRunID == runID else { return nil }
+                    return self.autoInstall
+                }) {
                     await self?.installHook(bundle, append: append)
                 }
                 #endif
             } catch {
                 await MainActor.run {
-                    guard let self, self.accountEpoch == epoch else { return }
+                    guard let self, self.accountEpoch == epoch, self.signInRunID == runID else { return }
                     self.handleSignInError(error)
                 }
             }
@@ -1777,6 +1783,7 @@ final class TFHomeModel: ObservableObject {
     }
 
     func cancelSignIn() {
+        signInRunID = nil
         let activeRelay = relay
         let activePhoneRelay = phoneRelay
         relay = nil
@@ -1854,7 +1861,7 @@ final class TFHomeModel: ObservableObject {
             lastSyncedAt[session.dsid] = Date()
             TFSessionStore.saveCatalog(sorted, dsid: session.dsid)
             loadProducts()
-            hydrateCachedDetailsAndIcons(for: sorted)
+            hydrateCachedDetailsAndIcons(for: sorted, dsid: session.dsid)
             scheduleDetailAndIconFetch(for: sorted, session: session, force: force, log: append)
             append("刷新完成：\(sorted.count) 个 App")
         } catch {
@@ -1888,12 +1895,12 @@ final class TFHomeModel: ObservableObject {
     }
 
     func ensureDetailLoaded(for app: TFBetaApp) async {
+        guard let session else { return }
         let epoch = accountEpoch
-        if details[app.id] == nil, let cached = TFSessionStore.loadDetail(appID: app.id) {
+        if details[app.id] == nil, let cached = TFSessionStore.loadDetail(appID: app.id, dsid: session.dsid) {
             details[app.id] = cached
             if let colors = cached.iconAsset?.colors { iconColors[app.id] = colors }
         }
-        guard let session else { return }
         if !Self.detailNeedsUpgrade(details[app.id]) {
             return
         }
@@ -1913,7 +1920,7 @@ final class TFHomeModel: ObservableObject {
             log: append
         ) {
             guard !Task.isCancelled, accountEpoch == epoch else { return }
-            TFSessionStore.saveDetail(fresh)
+            TFSessionStore.saveDetail(fresh, dsid: session.dsid)
             let file = await TFIcon.cache(appID: app.id, asset: fresh.iconAsset, force: false, log: append)
             guard !Task.isCancelled, accountEpoch == epoch else { return }
             details[app.id] = fresh
@@ -1925,7 +1932,7 @@ final class TFHomeModel: ObservableObject {
         }
     }
 
-    private func hydrateCachedDetailsAndIcons(for list: [TFBetaApp]) {
+    private func hydrateCachedDetailsAndIcons(for list: [TFBetaApp], dsid: String) {
         hydrateTask?.cancel()
         let productMap = products
         hydrateTask = Task { [weak self] in
@@ -1936,9 +1943,9 @@ final class TFHomeModel: ObservableObject {
                 var outColors: [String: TFIconColors] = [:]
                 for app in list {
                     if Task.isCancelled { break }
-                    if var detail = TFSessionStore.loadDetail(appID: app.id) {
+                    if var detail = TFSessionStore.loadDetail(appID: app.id, dsid: dsid) {
                         if Self.applyLocalDisplayOverrides(to: &detail, app: app, productMap: productMap) {
-                            TFSessionStore.saveDetail(detail)
+                            TFSessionStore.saveDetail(detail, dsid: dsid)
                         }
                         outDetails[app.id] = detail
                         if let colors = detail.iconAsset?.colors {
@@ -2004,7 +2011,7 @@ final class TFHomeModel: ObservableObject {
             var resolvedDetails: [String: TFAppDetail] = [:]
             var needsBulkFetch = force
             for app in list {
-                if let cached = TFSessionStore.loadDetail(appID: app.id) {
+                if let cached = TFSessionStore.loadDetail(appID: app.id, dsid: session.dsid) {
                     resolvedDetails[app.id] = cached
                     if TFHomeModel.detailNeedsUpgrade(cached) {
                         needsBulkFetch = true
@@ -2023,7 +2030,7 @@ final class TFHomeModel: ObservableObject {
                 )
                 if !bulk.isEmpty {
                     for (appID, detail) in bulk {
-                        TFSessionStore.saveDetail(detail)
+                        TFSessionStore.saveDetail(detail, dsid: session.dsid)
                         resolvedDetails[appID] = detail
                     }
                     await MainActor.run {
@@ -2057,7 +2064,7 @@ final class TFHomeModel: ObservableObject {
                                 session: session,
                                 log: log
                             ) {
-                                TFSessionStore.saveDetail(fresh)
+                                TFSessionStore.saveDetail(fresh, dsid: session.dsid)
                                 detail = fresh
                             }
                         }
@@ -2577,7 +2584,7 @@ final class TFHomeModel: ObservableObject {
                         self.resolvedProductURLs.removeValue(forKey: key)
                     }
                     if var detail = self.details[app.id], self.applyLocalDisplayOverrides(to: &detail, app: app) {
-                        TFSessionStore.saveDetail(detail)
+                        TFSessionStore.saveDetail(detail, dsid: session.dsid)
                         self.details[app.id] = detail
                     }
                     let detail = self.details[app.id]
