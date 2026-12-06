@@ -1,37 +1,7 @@
 import Foundation
+import AppleAuth
 
-// iPadn compatibility shims compiled from scripts/tf_archive_bridge.c into
-// each SDK's AppleAuth aggregate archive; these are not upstream AppleAuth APIs.
-@_silgen_name("tf_add_sinf")
-private func tf_add_sinf_c(_ ipa: UnsafePointer<CChar>?,
-                           _ entry: UnsafePointer<CChar>?,
-                           _ data: UnsafePointer<UInt8>?,
-                           _ size: UInt32) -> Int32
-
-@_silgen_name("tf_zip_open_read")
-private func tf_zip_open_read_c(_ path: UnsafePointer<CChar>?) -> OpaquePointer?
-
-@_silgen_name("tf_zip_close_read")
-private func tf_zip_close_read_c(_ handle: OpaquePointer?)
-
-@_silgen_name("tf_zip_count")
-private func tf_zip_count_c(_ handle: OpaquePointer?) -> Int32
-
-@_silgen_name("tf_zip_name")
-private func tf_zip_name_c(_ handle: OpaquePointer?, _ index: UInt32) -> UnsafePointer<CChar>?
-
-@_silgen_name("tf_zip_read")
-private func tf_zip_read_c(_ handle: OpaquePointer?,
-                           _ entry: UnsafePointer<CChar>?,
-                           _ data: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
-                           _ size: UnsafeMutablePointer<UInt32>?) -> Int32
-
-@_silgen_name("tf_free")
-private func tf_free_c(_ pointer: UnsafeMutableRawPointer?)
-
-@_silgen_name("tf_last_error")
-private func tf_last_error_c() -> UnsafePointer<CChar>?
-
+// Native compatibility ABI is owned and wrapped by the AppleAuth product.
 /// Writes `Payload/<App>.app/SC_Info/<name>.sinf` into a finished IPA.
 ///
 /// The blobs come from the install metadata's `sinf` plist; the member names come from
@@ -52,12 +22,12 @@ public enum TFSINF {
             return Report()
         }
         var report = Report()
-        guard let handle = ipa.path.withCString({ tf_zip_open_read_c($0) }) else {
+        guard let handle = ipa.path.withCString({ TFArchiveBridge.openRead($0) }) else {
             throw TFError.malformed("SINF: cannot open \(ipa.lastPathComponent): \(lastError())")
         }
         let names = names(of: handle)
         let existingNames = Set(names)
-        tf_zip_close_read_c(handle)
+        TFArchiveBridge.closeRead(handle)
         guard let root = appRoot(in: names) else {
             throw TFError.malformed("SINF: no Payload/<App>.app/Info.plist in IPA")
         }
@@ -73,7 +43,7 @@ public enum TFSINF {
             let ok = ipa.path.withCString { ipaPointer in
                 entry.withCString { entryPointer in
                     record.withUnsafeBytes { raw in
-                        tf_add_sinf_c(ipaPointer, entryPointer,
+                        TFArchiveBridge.addSinf(ipaPointer, entryPointer,
                                       raw.bindMemory(to: UInt8.self).baseAddress, size)
                     }
                 }
@@ -87,11 +57,11 @@ public enum TFSINF {
             report.paths.append(entry)
             report.sizes.append(record.count)
         }
-        guard let after = ipa.path.withCString({ tf_zip_open_read_c($0) }) else {
+        guard let after = ipa.path.withCString({ TFArchiveBridge.openRead($0) }) else {
             throw TFError.malformed("SINF: cannot reopen \(ipa.lastPathComponent): \(lastError())")
         }
-        report.members = Int(tf_zip_count_c(after))
-        tf_zip_close_read_c(after)
+        report.members = Int(TFArchiveBridge.count(after))
+        TFArchiveBridge.closeRead(after)
         for (index, entry) in report.paths.enumerated() {
             try verify(ipa: ipa, entry: entry, expected: records[index])
         }
@@ -100,16 +70,16 @@ public enum TFSINF {
 
     /// Reads every member, which makes libzip verify each CRC: a cheap `testzip`.
     public static func verifyArchive(ipa: URL) throws -> Int {
-        guard let handle = ipa.path.withCString({ tf_zip_open_read_c($0) }) else {
+        guard let handle = ipa.path.withCString({ TFArchiveBridge.openRead($0) }) else {
             throw TFError.malformed("testzip: cannot open \(ipa.lastPathComponent): \(lastError())")
         }
-        defer { tf_zip_close_read_c(handle) }
-        let count = Int(tf_zip_count_c(handle))
+        defer { TFArchiveBridge.closeRead(handle) }
+        let count = Int(TFArchiveBridge.count(handle))
         for name in names(of: handle) {
             var pointer: UnsafeMutablePointer<UInt8>?
             var size: UInt32 = 0
-            let ok = name.withCString { tf_zip_read_c(handle, $0, &pointer, &size) }
-            if let pointer { tf_free_c(pointer) }
+            let ok = name.withCString { TFArchiveBridge.read(handle, $0, &pointer, &size) }
+            if let pointer { TFArchiveBridge.free(pointer) }
             guard ok == 1 else {
                 throw TFError.malformed("testzip: \(name) failed CRC: \(lastError())")
             }
@@ -118,14 +88,14 @@ public enum TFSINF {
     }
 
     public static func memberCount(ipa: URL) -> Int {
-        guard let handle = ipa.path.withCString({ tf_zip_open_read_c($0) }) else { return -1 }
-        defer { tf_zip_close_read_c(handle) }
-        return Int(tf_zip_count_c(handle))
+        guard let handle = ipa.path.withCString({ TFArchiveBridge.openRead($0) }) else { return -1 }
+        defer { TFArchiveBridge.closeRead(handle) }
+        return Int(TFArchiveBridge.count(handle))
     }
 
     public static func members(ipa: URL) -> [String] {
-        guard let handle = ipa.path.withCString({ tf_zip_open_read_c($0) }) else { return [] }
-        defer { tf_zip_close_read_c(handle) }
+        guard let handle = ipa.path.withCString({ TFArchiveBridge.openRead($0) }) else { return [] }
+        defer { TFArchiveBridge.closeRead(handle) }
         return names(of: handle)
     }
 
@@ -388,12 +358,12 @@ public enum TFSINF {
     // MARK: archive inspection
 
     private static func names(of handle: OpaquePointer) -> [String] {
-        let count = Int(tf_zip_count_c(handle))
+        let count = Int(TFArchiveBridge.count(handle))
         guard count > 0 else { return [] }
         var result: [String] = []
         result.reserveCapacity(count)
         for index in 0..<count {
-            if let pointer = tf_zip_name_c(handle, UInt32(index)) {
+            if let pointer = TFArchiveBridge.name(handle, UInt32(index)) {
                 result.append(String(cString: pointer))
             }
         }
@@ -432,13 +402,13 @@ public enum TFSINF {
     }
 
     private static func read(ipa: URL, entry: String) -> Data? {
-        guard let handle = ipa.path.withCString({ tf_zip_open_read_c($0) }) else { return nil }
-        defer { tf_zip_close_read_c(handle) }
+        guard let handle = ipa.path.withCString({ TFArchiveBridge.openRead($0) }) else { return nil }
+        defer { TFArchiveBridge.closeRead(handle) }
         var pointer: UnsafeMutablePointer<UInt8>?
         var size: UInt32 = 0
-        let ok = entry.withCString { tf_zip_read_c(handle, $0, &pointer, &size) }
+        let ok = entry.withCString { TFArchiveBridge.read(handle, $0, &pointer, &size) }
         guard ok == 1, let pointer else { return nil }
-        defer { tf_free_c(pointer) }
+        defer { TFArchiveBridge.free(pointer) }
         return Data(bytes: pointer, count: Int(size))
     }
 
@@ -457,7 +427,7 @@ public enum TFSINF {
     }
 
     private static func lastError() -> String {
-        guard let pointer = tf_last_error_c() else { return "unknown error" }
+        guard let pointer = TFArchiveBridge.lastError() else { return "unknown error" }
         return String(cString: pointer)
     }
 }

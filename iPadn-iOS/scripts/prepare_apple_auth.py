@@ -162,7 +162,7 @@ def package_is_prepared(lock: dict) -> bool:
     saved = json.loads(stamp.read_text())
     if saved.get("lock_sha256") != hashlib.sha256(LOCK.read_bytes()).hexdigest():
         raise RuntimeError("AppleAuth stamp lock mismatch; remove generated vendor/AppleAuth before rebuilding")
-    if saved.get("script_sha256") != digest(Path(__file__)) or saved.get("bridge_sha256") != digest(HERE / "scripts/tf_archive_bridge.c"):
+    if saved.get("script_sha256") != digest(Path(__file__)) or saved.get("bridge_sha256") != digest(HERE / "scripts/tf_archive_bridge.c") or saved.get("wrapper_sha256") != digest(HERE / "scripts/tf_archive_bridge.swift"):
         raise RuntimeError("AppleAuth builder/bridge changed; remove the generated vendor/AppleAuth before rebuilding")
     if not saved.get("files") or "Package.swift" not in saved["files"]:
         raise RuntimeError("AppleAuth stamp has no complete package manifest")
@@ -186,7 +186,7 @@ def install_package(package: Path, lock: dict, output: Path, sdk_version: list[s
         for p in sorted(staged.rglob("*")):
             if p.is_file(): files[str(p.relative_to(staged))] = digest(p)
         stamp_data = {"lock_sha256": hashlib.sha256(LOCK.read_bytes()).hexdigest(),
-                      "script_sha256": digest(Path(__file__)), "bridge_sha256": digest(HERE / "scripts/tf_archive_bridge.c"), "upstream_commit": lock["upstream"]["commit"],
+                      "script_sha256": digest(Path(__file__)), "bridge_sha256": digest(HERE / "scripts/tf_archive_bridge.c"), "wrapper_sha256": digest(HERE / "scripts/tf_archive_bridge.swift"), "upstream_commit": lock["upstream"]["commit"],
                       "xcodebuild": sdk_version, "outputs": str(output), "files": files}
         (staged / ".prepare-stamp.json").write_text(json.dumps(stamp_data, indent=2) + "\n")
         shutil.move(str(staged), str(target))
@@ -245,10 +245,10 @@ def prepare(args):
     package_file = package / "Package.swift"
     package_text = package_file.read_text()
     package_text = replace_once(package_text, '.iOS(.v13)', '.iOS(.v16)', "package deployment alignment")
-    package_text = replace_once(package_text,
-        '.library(name: "AppleAuth", targets: ["AppleAuth"])',
-        '.library(name: "AppleAuth", type: .static, targets: ["AppleAuth"])',
-        "static product preserves downstream bridge symbol resolution")
+    # Keep the native compatibility wrapper in the product that owns its archive.
+    # An automatic product can safely become dynamic: its public Swift methods
+    # reference all C bridge entries before downstream TestFlightKit is linked.
+    shutil.copy2(HERE / "scripts/tf_archive_bridge.swift", package / "Sources/AppleAuth/TFArchiveBridge.swift")
     package_text = replace_once(package_text,
         '.linkedLibrary("c++"), .linkedFramework("CoreFoundation")',
         '.linkedLibrary("c++"), .linkedLibrary("z"), .linkedFramework("CoreFoundation"), '
