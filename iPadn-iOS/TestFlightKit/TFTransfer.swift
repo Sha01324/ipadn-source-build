@@ -8,6 +8,17 @@ public final class TFTransferHandle: @unchecked Sendable {
     private var paused = false
     private var pauseContinuation: CheckedContinuation<Void, Error>?
     private var pausedResumeData: Data?
+    private var transferID = UUID()
+
+    // A reused handle must never import resume requests (and their Cookie headers) from a prior download.
+    func beginTransfer() -> UUID {
+        lock.lock()
+        defer { lock.unlock() }
+        transferID = UUID()
+        task = nil
+        pausedResumeData = nil
+        return transferID
+    }
 
     public init() {}
 
@@ -34,7 +45,7 @@ public final class TFTransferHandle: @unchecked Sendable {
         lock.unlock()
         task?.cancel(byProducingResumeData: { [weak self] data in
             guard let self, let data, !data.isEmpty else { return }
-            self.storePausedResumeData(data)
+            self.storePausedResumeData(data, task: task)
         })
     }
 
@@ -64,8 +75,13 @@ public final class TFTransferHandle: @unchecked Sendable {
         continuation?.resume(throwing: TFError.cancelled)
     }
 
-    func attach(_ task: URLSessionDownloadTask) {
+    func attach(_ task: URLSessionDownloadTask, transferID: UUID) {
         lock.lock()
+        guard self.transferID == transferID else {
+            lock.unlock()
+            task.cancel()
+            return
+        }
         self.task = task
         let cancelled = self.cancelled
         let paused = self.paused
@@ -75,22 +91,23 @@ public final class TFTransferHandle: @unchecked Sendable {
         } else if paused {
             task.cancel(byProducingResumeData: { [weak self] data in
                 guard let self, let data, !data.isEmpty else { return }
-                self.storePausedResumeData(data)
+                self.storePausedResumeData(data, task: task)
             })
         }
     }
 
-    func storePausedResumeData(_ data: Data) {
+    func storePausedResumeData(_ data: Data, task: URLSessionDownloadTask?) {
         lock.lock()
-        if !cancelled {
+        if !cancelled, let task, self.task === task {
             pausedResumeData = data
         }
         lock.unlock()
     }
 
-    func takePausedResumeData() -> Data? {
+    func takePausedResumeData(transferID: UUID) -> Data? {
         lock.lock()
         defer { lock.unlock() }
+        guard self.transferID == transferID else { return nil }
         let data = pausedResumeData
         pausedResumeData = nil
         return data
@@ -133,7 +150,40 @@ private struct TFBackgroundFallbackError: Error {}
 /// Falls back cleanly to foreground `TFNet.configuration()` on `-3000` / permission errors
 /// or when direct proxy-bypass mode is requested.
 final class TFBackgroundSessionHub: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
-    static let shared = TFBackgroundSessionHub()
+    static let shared = TFBackgroundSessionHub(isolatedCookies: false)
+    static let isolated = TFBackgroundSessionHub(isolatedCookies: true)
+
+    static func hub(isolatedCookies: Bool) -> TFBackgroundSessionHub {
+        isolatedCookies ? isolated : shared
+    }
+
+    static func hub(identifier: String) -> TFBackgroundSessionHub? {
+        if identifier == TFTransfer.backgroundSessionIdentifier { return shared }
+        if identifier == TFTransfer.backgroundSessionIdentifier(isolatedCookies: true) { return isolated }
+        return nil
+    }
+
+    let isolatedCookies: Bool
+
+    private init(isolatedCookies: Bool) {
+        self.isolatedCookies = isolatedCookies
+        super.init()
+    }
+
+    static func configuration(isolatedCookies: Bool) -> URLSessionConfiguration {
+        let config = URLSessionConfiguration.background(withIdentifier: TFTransfer.backgroundSessionIdentifier(isolatedCookies: isolatedCookies))
+        config.isDiscretionary = false
+        config.sessionSendsLaunchEvents = true
+        config.httpMaximumConnectionsPerHost = 3
+        config.timeoutIntervalForRequest = 60
+        config.timeoutIntervalForResource = 24 * 3600
+        if isolatedCookies {
+            config.httpCookieStorage = nil
+            config.httpCookieAcceptPolicy = .never
+            config.httpShouldSetCookies = false
+        }
+        return config
+    }
 
     private let lock = NSLock()
     private var attempts: [String: TFTransferAttempt] = [:]
@@ -141,15 +191,17 @@ final class TFBackgroundSessionHub: NSObject, URLSessionDownloadDelegate, @unche
     private var _backgroundUnavailable = false
     private var backgroundCompletion: (@Sendable () -> Void)?
 
-    private lazy var session: URLSession = {
-        let config = URLSessionConfiguration.background(withIdentifier: TFTransfer.backgroundSessionIdentifier)
-        config.isDiscretionary = false
-        config.sessionSendsLaunchEvents = true
-        config.httpMaximumConnectionsPerHost = 3
-        config.timeoutIntervalForRequest = 60
-        config.timeoutIntervalForResource = 24 * 3600
-        return URLSession(configuration: config, delegate: self, delegateQueue: nil)
-    }()
+    private let sessionLock = NSLock()
+    private var storedSession: URLSession?
+    private var session: URLSession {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        if let storedSession { return storedSession }
+        let created = URLSession(configuration: Self.configuration(isolatedCookies: isolatedCookies),
+                                 delegate: self, delegateQueue: nil)
+        storedSession = created
+        return created
+    }
 
     var preferForeground: Bool {
         get { lock.lock(); defer { lock.unlock() }; return _preferForeground }
@@ -254,13 +306,29 @@ public enum TFTransfer {
         (Bundle.main.bundleIdentifier ?? "app.local.iPadn") + ".background.tf.downloads"
     }
 
+    public static func backgroundSessionIdentifier(isolatedCookies: Bool) -> String {
+        backgroundSessionIdentifier + (isolatedCookies ? ".isolated-cookies" : "")
+    }
+
     public static var preferForegroundSession: Bool {
         get { TFBackgroundSessionHub.shared.preferForeground }
-        set { TFBackgroundSessionHub.shared.preferForeground = newValue }
+        set {
+            TFBackgroundSessionHub.shared.preferForeground = newValue
+            TFBackgroundSessionHub.isolated.preferForeground = newValue
+        }
+    }
+
+    /// Returns false for another feature's identifier; the caller retains its completion.
+    @discardableResult
+    public static func handleBackgroundEvents(identifier: String,
+                                              completionHandler: @escaping @Sendable () -> Void) -> Bool {
+        guard let hub = TFBackgroundSessionHub.hub(identifier: identifier) else { return false }
+        hub.setBackgroundCompletion(completionHandler)
+        return true
     }
 
     public static func handleBackgroundEvents(completionHandler: @escaping @Sendable () -> Void) {
-        TFBackgroundSessionHub.shared.setBackgroundCompletion(completionHandler)
+        handleBackgroundEvents(identifier: backgroundSessionIdentifier, completionHandler: completionHandler)
     }
 
     public struct Outcome {
@@ -268,13 +336,15 @@ public enum TFTransfer {
         public var attempts: [String]
     }
 
-    static func isResumeDataCompatible(_ data: Data?, usingBackground: Bool) -> Bool {
+    static func isResumeDataCompatible(_ data: Data?, usingBackground: Bool,
+                                       isolatedCookies: Bool = false) -> Bool {
         guard let data, !data.isEmpty else { return false }
         if let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
            let bgID = plist["NSURLSessionResumeInfoBackgroundIdentifier"] as? String, !bgID.isEmpty {
-            return usingBackground
+            return usingBackground && bgID == backgroundSessionIdentifier(isolatedCookies: isolatedCookies)
         }
-        return !usingBackground ? true : true
+        // Opaque foreground data is accepted only inside this download's fixed Cookie policy.
+        return true
     }
 
     static func isBackgroundFileError(_ error: Error) -> Bool {
@@ -299,11 +369,14 @@ public enum TFTransfer {
 
     public static func download(url: URL, to destination: URL,
                                 handle: TFTransferHandle,
+                                isolatedCookies: Bool = false,
                                 progress: @escaping @Sendable (Int64, Int64) -> Void,
                                 onResume: (@Sendable () -> Void)? = nil,
                                 onForegroundFallback: (@Sendable () -> Void)? = nil,
                                 refresh: () async throws -> URL?,
                                 log: @escaping @Sendable (String) -> Void) async throws -> Outcome {
+        let transferID = handle.beginTransfer()
+        let hub = TFBackgroundSessionHub.hub(isolatedCookies: isolatedCookies)
         var attempts: [String] = []
         var resumeData: Data?
         var current = url
@@ -316,14 +389,16 @@ public enum TFTransfer {
                 if handle.isCancelled { throw TFError.cancelled }
                 onResume?()
             }
-            let useBackground = !TFBackgroundSessionHub.shared.shouldUseForeground && TFNet.mode != .direct
+            let useBackground = !hub.shouldUseForeground && TFNet.mode != .direct
             if !useBackground {
                 onForegroundFallback?()
             }
-            let effectiveResume = isResumeDataCompatible(resumeData, usingBackground: useBackground) ? resumeData : nil
+            let effectiveResume = isResumeDataCompatible(resumeData, usingBackground: useBackground,
+                                                          isolatedCookies: isolatedCookies) ? resumeData : nil
             let attemptIndex = failureCount + 1
             do {
-                let attempt = TFTransferAttempt(handle: handle, progress: progress, useBackground: useBackground)
+                let attempt = TFTransferAttempt(handle: handle, progress: progress, useBackground: useBackground,
+                                                isolatedCookies: isolatedCookies, transferID: transferID)
                 let (temporary, response) = try await attempt.run(url: current, resume: effectiveResume)
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
                 defer { try? FileManager.default.removeItem(at: temporary) }
@@ -337,21 +412,21 @@ public enum TFTransfer {
                 return Outcome(bytes: bytes, attempts: attempts)
             } catch is TFBackgroundFallbackError {
                 if handle.isCancelled { throw TFError.cancelled }
-                TFBackgroundSessionHub.shared.markBackgroundUnavailable()
+                hub.markBackgroundUnavailable()
                 resumeData = nil
                 onForegroundFallback?()
                 log("cdn: background session unavailable, falling back to foreground session")
                 continue
             } catch let paused as TFTransferPausedError {
                 if handle.isCancelled { throw TFError.cancelled }
-                let captured = paused.resumeData ?? handle.takePausedResumeData()
+                let captured = paused.resumeData ?? handle.takePausedResumeData(transferID: transferID)
                 if let captured, !captured.isEmpty {
                     resumeData = captured
                 }
                 log("cdn: paused (" + (resumeData == nil ? "no resume data" : "resume data \(resumeData!.count) B") + ")")
                 try await handle.waitWhilePaused()
                 if handle.isCancelled { throw TFError.cancelled }
-                if let late = handle.takePausedResumeData(), !late.isEmpty {
+                if let late = handle.takePausedResumeData(transferID: transferID), !late.isEmpty {
                     resumeData = late
                 }
                 onResume?()
@@ -360,7 +435,7 @@ public enum TFTransfer {
                 if handle.isCancelled { throw TFError.cancelled }
                 if case TFError.cancelled = error { throw TFError.cancelled }
                 if useBackground && isBackgroundFileError(error) {
-                    TFBackgroundSessionHub.shared.markBackgroundUnavailable()
+                    hub.markBackgroundUnavailable()
                     resumeData = nil
                     onForegroundFallback?()
                     log("cdn: background file error (\((error as NSError).code)), retrying in foreground")
@@ -393,6 +468,9 @@ final class TFTransferAttempt: NSObject, URLSessionDownloadDelegate, @unchecked 
     private let handle: TFTransferHandle
     private let progress: @Sendable (Int64, Int64) -> Void
     private let useBackground: Bool
+    private let isolatedCookies: Bool
+    private let transferID: UUID
+    private var hub: TFBackgroundSessionHub { .hub(isolatedCookies: isolatedCookies) }
     private let taskID = UUID().uuidString
     private var continuation: CheckedContinuation<(URL, URLResponse?), Error>?
     private var foregroundSession: URLSession?
@@ -402,15 +480,18 @@ final class TFTransferAttempt: NSObject, URLSessionDownloadDelegate, @unchecked 
     private var finished = false
     private var lastEmit: CFAbsoluteTime = 0
 
-    init(handle: TFTransferHandle, progress: @escaping @Sendable (Int64, Int64) -> Void, useBackground: Bool = false) {
+    init(handle: TFTransferHandle, progress: @escaping @Sendable (Int64, Int64) -> Void,
+         useBackground: Bool = false, isolatedCookies: Bool = false, transferID: UUID) {
         self.handle = handle
         self.progress = progress
         self.useBackground = useBackground
+        self.isolatedCookies = isolatedCookies
+        self.transferID = transferID
     }
 
     deinit {
         if useBackground {
-            TFBackgroundSessionHub.shared.unregister(taskID: taskID)
+            hub.unregister(taskID: taskID)
         } else {
             foregroundSession?.invalidateAndCancel()
         }
@@ -423,9 +504,10 @@ final class TFTransferAttempt: NSObject, URLSessionDownloadDelegate, @unchecked 
             request.timeoutInterval = 300
             let session: URLSession
             if useBackground {
-                session = TFBackgroundSessionHub.shared.register(taskID: taskID, attempt: self)
+                session = hub.register(taskID: taskID, attempt: self)
             } else {
-                let fg = URLSession(configuration: TFNet.configuration(), delegate: self, delegateQueue: nil)
+                let fg = URLSession(configuration: TFNet.configuration(cookieStorage: isolatedCookies ? nil : .shared,
+                                                                       acceptCookies: isolatedCookies ? false : nil), delegate: self, delegateQueue: nil)
                 self.foregroundSession = fg
                 session = fg
             }
@@ -438,7 +520,7 @@ final class TFTransferAttempt: NSObject, URLSessionDownloadDelegate, @unchecked 
             if useBackground {
                 task.taskDescription = taskID
             }
-            handle.attach(task)
+            handle.attach(task, transferID: transferID)
             task.resume()
         }
     }
@@ -529,7 +611,7 @@ final class TFTransferAttempt: NSObject, URLSessionDownloadDelegate, @unchecked 
         guard !finished else { return }
         finished = true
         if useBackground {
-            TFBackgroundSessionHub.shared.unregister(taskID: taskID)
+            hub.unregister(taskID: taskID)
         } else {
             foregroundSession?.invalidateAndCancel()
         }

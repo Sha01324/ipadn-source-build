@@ -130,7 +130,8 @@ jobs:
               'xcode': subprocess.check_output(['xcodebuild', '-version'], text=True).strip(),
               'minimum_ios': info['MinimumOSVersion'],
               'signed': False,
-              'features': ['product-id-catalog', 'testflight-session', 'testflight-invitations'],
+              'features': ['product-id-catalog', 'testflight-session', 'testflight-invitations',
+                           'testflight-store-account-reuse', 'testflight-public-directory', 'downloaded-ipa-decrypt-workflow'],
               'apple_auth_source': json.loads(Path('vendor/apple-auth-lock.json').read_text())['upstream'],
               'note': 'Sign with your own tool before installing; real-account TestFlight acceptance is not automated.'
           }, indent=2) + '\n')

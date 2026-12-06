@@ -7,8 +7,9 @@ import TestFlightKit
 /// Keychain-backed TestFlight session metadata per DSID (L3 persistence).
 ///
 /// Security & invariant boundaries:
-/// - PET is NEVER stored here (short-lived, memory-only).
-/// - Store cookies are NEVER duplicated here (sole read point stays `AccountScope.cookies(for:)`).
+/// - PET and account passwords are NEVER stored here.
+/// - Mac Store cookies stay in `AccountScope`. Partial iOS bridge cookies stay in this
+///   same protected session record, so relaunch cannot pair a new session with an old Mac jar.
 /// - Stored in Keychain with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, matching `KeychainStore`.
 struct StoredTFSession: Codable, Equatable {
     let dsid: String
@@ -18,6 +19,8 @@ struct StoredTFSession: Codable, Equatable {
     let baseHeaders: [String: String]
     let storeFront: String
     let updatedAt: Date
+    /// Optional for backward-compatible decoding of existing Mac sessions.
+    var bridgeCookies: [String: String]? = nil
 
     var amdm: String? {
         baseHeaders["X-Apple-AMD-M"]
@@ -100,7 +103,8 @@ enum TFSessionStore {
             accountID: session.account,
             baseHeaders: session.baseHeaders.isEmpty ? context.headers : session.baseHeaders,
             storeFront: context.storefront,
-            updatedAt: Date()
+            updatedAt: Date(),
+            bridgeCookies: context.headers["X-Apple-TestFlight-iOS"] == "1" ? context.storeCookies : nil
         )
         try write(map)
         return true

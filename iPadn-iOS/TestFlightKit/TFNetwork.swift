@@ -65,11 +65,21 @@ public enum TFNet {
     /// which is the only supported way to ignore a system HTTP proxy.
     public static func configuration(mode: TFNetworkMode = TFNet.mode,
                                      direct: Bool = false,
-                                     cookieStorage: HTTPCookieStorage? = nil) -> URLSessionConfiguration {
+                                     cookieStorage: HTTPCookieStorage? = nil,
+                                     acceptCookies: Bool? = nil) -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.default
         configuration.timeoutIntervalForRequest = 60
         configuration.timeoutIntervalForResource = 600
         if let cookieStorage { configuration.httpCookieStorage = cookieStorage }
+        if acceptCookies == true {
+            configuration.httpCookieAcceptPolicy = .always
+            configuration.httpShouldSetCookies = true
+        } else if acceptCookies == false {
+            // nil alone leaves the default shared jar in place. Disable both send and receive.
+            configuration.httpCookieStorage = nil
+            configuration.httpCookieAcceptPolicy = .never
+            configuration.httpShouldSetCookies = false
+        }
         switch mode {
         case .proxy:
             break
@@ -83,8 +93,10 @@ public enum TFNet {
 
     public static func session(mode: TFNetworkMode = TFNet.mode,
                                direct: Bool = false,
-                               cookieStorage: HTTPCookieStorage? = nil) -> URLSession {
-        URLSession(configuration: configuration(mode: mode, direct: direct, cookieStorage: cookieStorage))
+                               cookieStorage: HTTPCookieStorage? = nil,
+                               acceptCookies: Bool? = nil) -> URLSession {
+        URLSession(configuration: configuration(mode: mode, direct: direct, cookieStorage: cookieStorage,
+                                               acceptCookies: acceptCookies))
     }
 
     private static func pooledSession(mode: TFNetworkMode,
@@ -99,24 +111,15 @@ public enum TFNet {
                 stateLock.unlock()
                 return (existing, false)
             }
-            let cfg = configuration(mode: mode, direct: direct, cookieStorage: cookieStorage)
-            if acceptCookies {
-                cfg.httpCookieAcceptPolicy = .always
-                cfg.httpShouldSetCookies = true
-            } else {
-                cfg.httpCookieAcceptPolicy = .never
-                cfg.httpShouldSetCookies = false
-            }
+            let cfg = configuration(mode: mode, direct: direct, cookieStorage: cookieStorage,
+                                    acceptCookies: acceptCookies)
             let created = URLSession(configuration: cfg)
             sessionPool[key] = created
             stateLock.unlock()
             return (created, false)
         }
-        let cfg = configuration(mode: mode, direct: direct, cookieStorage: cookieStorage)
-        if acceptCookies {
-            cfg.httpCookieAcceptPolicy = .always
-            cfg.httpShouldSetCookies = true
-        }
+        let cfg = configuration(mode: mode, direct: direct, cookieStorage: cookieStorage,
+                                acceptCookies: acceptCookies)
         return (URLSession(configuration: cfg), true)
     }
 

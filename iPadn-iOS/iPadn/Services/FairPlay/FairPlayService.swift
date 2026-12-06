@@ -41,7 +41,17 @@ final class FairPlayService: ObservableObject {
     /// Paths already handled automatically, so a re-render does not restart.
     private(set) var autoHandled: Set<String> = []
 
-    init() {
+    typealias Worker = (URL, @escaping () -> Bool, @escaping (FairPlayProgress) -> Void, @escaping (FairPlayLine) -> Void) throws -> FairPlayDecryptor.Outcome
+    private let worker: Worker
+    private let records: DecryptRecordStore
+    private(set) var activeSourceURL: URL?
+
+    init(records: DecryptRecordStore? = nil, worker: Worker? = nil) {
+        self.records = records ?? .shared
+        self.worker = worker ?? { source, cancelled, report, log in
+            try FairPlayDecryptor.decrypt(ipaURL: source, allowBundleStaging: false,
+                                          isCancelled: cancelled, report: report, log: log)
+        }
         autoDecryptOnComplete = UserDefaults.standard.bool(forKey: Self.autoKey)
     }
 
@@ -68,13 +78,14 @@ final class FairPlayService: ObservableObject {
         // first progress tick, not after the run finishes.
         let bytes = (try? FileManager.default.attributesOfItem(atPath: source.path)[.size] as? NSNumber)?.intValue ?? 0
         let record = DecryptRecord(sourceJobID: jobID,
+                                   sourcePath: FairPlayEnvironment.sourceKey(source),
                                    sourceName: source.lastPathComponent,
                                    sourceBytes: bytes,
                                    appName: appName ?? displayName,
                                    isTestFlight: source.path.contains("/TestFlight/") ? true : nil,
                                    state: .running,
                                    origin: origin)
-        DecryptRecordStore.shared.upsert(record)
+        self.records.upsert(record)
         activeRecordID = record.id
 
         let flag = CancelFlag()
@@ -94,20 +105,27 @@ final class FairPlayService: ObservableObject {
         }
         let logBuffer = LineBuffer()
 
+        let worker = self.worker
+        activeSourceURL = source.standardizedFileURL.resolvingSymlinksInPath()
         task = Task { [weak self] in
             let outcome: Result<FairPlayDecryptor.Outcome, Error> = await withCheckedContinuation { continuation in
-                DispatchQueue.global(qos: .userInitiated).async {
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                     do {
-                        let value = try FairPlayDecryptor.decrypt(
-                            ipaURL: source,
-                            allowBundleStaging: false,
-                            isCancelled: { flag.isCancelled },
-                            report: { progress in
-                                Task { @MainActor [weak self] in self?.apply(progress) }
+                        let value = try worker(
+                            source,
+                            { flag.isCancelled },
+                            { progress in
+                                Task { @MainActor [weak self] in
+                                    guard self?.activeRecordID == record.id else { return }
+                                    self?.apply(progress)
+                                }
                             },
-                            log: { line in
+                            { line in
                                 logBuffer.append(line)
-                                Task { @MainActor [weak self] in self?.append(line) }
+                                Task { @MainActor [weak self] in
+                                    guard self?.activeRecordID == record.id, self?.isRunning == true else { return }
+                                    self?.append(line)
+                                }
                             }
                         )
                         continuation.resume(returning: .success(value))
@@ -158,7 +176,7 @@ final class FairPlayService: ObservableObject {
                     self.step = "完成"
                     self.failure = mapped
                     if let id = self.activeRecordID {
-                        DecryptRecordStore.shared.update(id: id) { record in
+                        self.records.update(id: id) { record in
                             record.verification = .none
                             record.failure = mapped
                             record.state = .plain
@@ -188,11 +206,15 @@ final class FairPlayService: ObservableObject {
     }
 
     func cancel() {
+        guard isRunning else { return }
         cancelFlag.cancel()
         step = "正在取消…"
     }
 
     func reset() {
+        // Keep ownership until the blocking worker acknowledges cancellation.
+        guard !isRunning else { cancel(); return }
+        activeSourceURL = nil
         cancelFlag.cancel()
         task?.cancel()
         task = nil
@@ -229,7 +251,7 @@ final class FairPlayService: ObservableObject {
     private func finishRecord(with value: FairPlayDecryptor.Outcome, clean: Bool, untouched: Bool) {
         guard let id = activeRecordID else { return }
         let bytes = (try? FileManager.default.attributesOfItem(atPath: value.outputURL.path)[.size] as? NSNumber)?.intValue
-        DecryptRecordStore.shared.update(id: id) { record in
+        self.records.update(id: id) { record in
             record.outputName = value.outputURL.lastPathComponent
             record.outputBytes = bytes
             record.counts = DecryptCounts(decrypted: value.decrypted, plain: value.plain,
@@ -244,7 +266,7 @@ final class FairPlayService: ObservableObject {
 
     private func failRecord(reason: DecryptFailure, cancelled: Bool) {
         guard let id = activeRecordID else { return }
-        DecryptRecordStore.shared.update(id: id) { record in
+        self.records.update(id: id) { record in
             record.state = cancelled ? .cancelled : .failed
             record.failure = reason
             record.finishedAt = Date()

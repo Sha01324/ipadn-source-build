@@ -13,6 +13,11 @@ final class DecryptRecordStore: ObservableObject {
     private let limit = 50
     private var loaded = false
     private let fileManager = FileManager.default
+    private let directory: URL
+
+    init(directory: URL = FairPlayEnvironment.documentsDirectory) {
+        self.directory = directory
+    }
     private let persistQueue = DispatchQueue(label: "iPadn.decrypt-records", qos: .utility)
     private var outputURLCache: [String: URL?] = [:]
     private var sourceURLCache: [String: URL?] = [:]
@@ -26,15 +31,15 @@ final class DecryptRecordStore: ObservableObject {
     }
 
     private var storeURL: URL {
-        FairPlayEnvironment.documentsDirectory.appendingPathComponent("fairplay-records.json")
+        directory.appendingPathComponent("fairplay-records.json")
     }
 
     var outputDirectory: URL {
-        FairPlayEnvironment.documentsDirectory.appendingPathComponent("Decrypted", isDirectory: true)
+        directory.appendingPathComponent("Decrypted", isDirectory: true)
     }
 
     private var iconDirectory: URL {
-        FairPlayEnvironment.documentsDirectory.appendingPathComponent("DecryptIcons", isDirectory: true)
+        directory.appendingPathComponent("DecryptIcons", isDirectory: true)
     }
 
     // MARK: - lifecycle
@@ -110,10 +115,17 @@ final class DecryptRecordStore: ObservableObject {
     }
 
     func sourceURL(for record: DecryptRecord) -> URL? {
+        if let path = record.sourcePath {
+            guard PackageService.isSafeArchivePath(path) else { return nil }
+            let docs = directory.resolvingSymlinksInPath()
+            let url = docs.appendingPathComponent(path).resolvingSymlinksInPath()
+            guard url.path.hasPrefix(docs.path + "/"), fileManager.fileExists(atPath: url.path) else { return nil }
+            return url
+        }
         guard let name = Self.safeBasename(record.sourceName) else { return nil }
         let cacheKey = "\(name)|\(record.bundleID ?? "")"
         if let cached = sourceURLCache[cacheKey] { return cached }
-        let docs = FairPlayEnvironment.documentsDirectory
+        let docs = directory
         let tfRoot = docs.appendingPathComponent("TestFlight", isDirectory: true)
         let stem = Self.safeBasename((name as NSString).deletingPathExtension)
         let bundle = Self.safeBasename(record.bundleID)

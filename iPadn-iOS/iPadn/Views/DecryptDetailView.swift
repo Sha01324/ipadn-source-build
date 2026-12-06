@@ -3,6 +3,7 @@ import SwiftUI
 /// Unified detail view for live processing, completed outputs, partial runs, failures and history records.
 struct DecryptDetailView: View {
     let recordID: UUID
+    var retry: (() -> Void)? = nil
     @ObservedObject private var records = DecryptRecordStore.shared
     @ObservedObject private var service = FairPlayHub.shared.service
     @ObservedObject private var ui = FairPlayPresentation.shared
@@ -70,7 +71,7 @@ struct DecryptDetailView: View {
                     if let record {
                         if let source = ui.source(for: record, manager: manager), !live {
                             Button("重新解密", systemImage: "arrow.clockwise") {
-                                ui.requestStart(url: source, job: sourceJob(record))
+                                if let retry { retry() } else { ui.requestStart(url: source, job: sourceJob(record)) }
                             }
                         }
                         if ui.currentOutput(record) != nil {
@@ -273,7 +274,7 @@ struct DecryptDetailView: View {
             VStack(spacing: 10) {
                 if let url = ui.source(for: record, manager: manager) {
                     Button {
-                        ui.requestStart(url: url, job: sourceJob(record))
+                        if let retry { retry() } else { ui.requestStart(url: url, job: sourceJob(record)) }
                     } label: {
                         Text("重新解密").frame(maxWidth: .infinity)
                     }

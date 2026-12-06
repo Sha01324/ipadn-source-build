@@ -36,7 +36,7 @@ public enum TFAPI {
             + " rosetta=" + (context.headers["X-Apple-Rosetta-Available"] ?? "-"))
         log("authenticate: posting \(context.body.count) B · \(context.summary)")
 
-        let (data, response) = try await send(request)
+        let (data, response) = try await send(request, isolatedCookies: context.headers["X-Apple-TestFlight-iOS"] == "1")
         try ensure(response, data: data, path: path)
 
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -826,7 +826,7 @@ public enum TFAPI {
             + " B dsid ..." + String(dsid.suffix(4))
         log(summary)
 
-        let (data, response) = try await send(request)
+        let (data, response) = try await send(request, isolatedCookies: session.baseHeaders["X-Apple-TestFlight-iOS"] == "1")
         let status = (response as? HTTPURLResponse)?.statusCode ?? -1
         guard status == 200 else {
             let text = String(decoding: data.prefix(200), as: UTF8.self)
@@ -867,7 +867,8 @@ public enum TFAPI {
         log(method + " " + (request.url?.absoluteString ?? path) + " · digest ok · req "
             + String(requestID.count) + " hex")
 
-        let (data, response) = try await send(request, allowRetry: allowRetry)
+        let (data, response) = try await send(request, allowRetry: allowRetry,
+                                              isolatedCookies: session.baseHeaders["X-Apple-TestFlight-iOS"] == "1")
         try ensure(response, data: data, path: path)
         return data
     }
@@ -885,10 +886,13 @@ public enum TFAPI {
 
     // MARK: - transport
 
-    private static func send(_ request: URLRequest, allowRetry: Bool = true) async throws -> (Data, HTTPURLResponse) {
+    private static func send(_ request: URLRequest, allowRetry: Bool = true,
+                             isolatedCookies: Bool = false) async throws -> (Data, HTTPURLResponse) {
         var request = request
         request.timeoutInterval = 30
-        return try await TFNet.data(for: request, cookieStorage: .shared, acceptCookies: true, allowRetry: allowRetry)
+        // The bridge carries account-scoped cookies in its body; never add a shared HTTP jar.
+        return try await TFNet.data(for: request, cookieStorage: isolatedCookies ? nil : .shared,
+                                    acceptCookies: !isolatedCookies, allowRetry: allowRetry)
     }
 
     private static func ensure(_ response: HTTPURLResponse, data: Data, path: String) throws {

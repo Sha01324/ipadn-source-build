@@ -73,7 +73,9 @@ final class FairPlayPresentation: ObservableObject {
     }
 
     var service: FairPlayService { FairPlayHub.shared.service }
-    var records: DecryptRecordStore { .shared }
+    private let recordStore: DecryptRecordStore?
+    init(records: DecryptRecordStore? = nil) { recordStore = records }
+    var records: DecryptRecordStore { recordStore ?? .shared }
 
     func navigate(_ route: PackageRoute) {
         var next = NavigationPath()
@@ -123,11 +125,23 @@ final class FairPlayPresentation: ObservableObject {
     }
 
     func source(for record: DecryptRecord, manager: DownloadManager) -> URL? {
+        // An exact key is authoritative, including when its file has disappeared.
+        if record.sourcePath != nil { return records.sourceURL(for: record) }
         if let job = job(for: record, manager: manager), let url = manager.fileURL(job) { return url }
         return records.sourceURL(for: record)
     }
 
     func job(for record: DecryptRecord, manager: DownloadManager) -> DownloadJob? {
+        if record.sourcePath != nil {
+            guard let source = records.sourceURL(for: record) else { return nil }
+            let path = PackageOutputPolicy.canonicalPath(source)
+            let matches = manager.jobs.filter { job in
+                if let id = record.sourceJobID, job.id != id { return false }
+                guard let url = manager.fileURL(job) else { return false }
+                return PackageOutputPolicy.canonicalPath(url) == path
+            }
+            return matches.count == 1 ? matches.first : nil
+        }
         if let id = record.sourceJobID { return manager.jobs.first { $0.id == id } }
         let matches = manager.jobs.filter { job in
             guard let url = manager.fileURL(job), url.lastPathComponent == record.sourceName else { return false }
@@ -140,6 +154,7 @@ final class FairPlayPresentation: ObservableObject {
         let size = cachedFileSize(of: url)
         return records.records.filter {
             if let jobID, $0.sourceJobID == jobID { return true }
+            if let path = $0.sourcePath { return path == FairPlayEnvironment.sourceKey(url) }
             return $0.sourceJobID == nil && $0.sourceName == url.lastPathComponent && $0.sourceBytes == size
         }
     }
@@ -276,17 +291,39 @@ final class FairPlayPresentation: ObservableObject {
     /// enforcing file existence, single-active-run guard, and full metadata/icon recording
     /// (never hijacking another running job's `activeRecordID`).
     func startStandaloneDecrypt(url: URL, displayName: String) -> StandaloneDecryptOutcome {
+        startDownloadedDecrypt(url: url, displayName: displayName, requireInspection: false)
+    }
+
+    /// Explicit downloaded-file operation, available independently of the Pro workbench.
+    func startDownloadedDecrypt(url: URL, displayName: String, job: DownloadJob? = nil,
+                                requireInspection: Bool = true) -> StandaloneDecryptOutcome {
         guard FileManager.default.fileExists(atPath: url.path) else {
             return .unavailable(AppText.text("原始 IPA 已不存在，请重新导入。"))
         }
         if service.isRunning {
             if let activeID = service.activeRecordID,
                let active = records.records.first(where: { $0.id == activeID }),
-               active.sourceJobID == nil,
-               active.sourceName == url.lastPathComponent {
+               active.sourceJobID == job?.id,
+               service.activeSourceURL == url.standardizedFileURL.resolvingSymlinksInPath() {
                 return .started(activeID)
             }
             return .unavailable(AppText.text("当前已有解密任务正在进行，请等待完成后再试。"))
+        }
+        guard url.pathExtension.lowercased() == "ipa" else {
+            return .unavailable(AppText.text("此工作流只支持 IPA 文件。"))
+        }
+        if requireInspection {
+            guard let detection = detections[url], detectedIdentities[url] == signature(url) else {
+                return .unavailable(AppText.text("请先检查原始 IPA 的加密状态。"))
+            }
+            guard detection.state == .encrypted else {
+                return .unavailable(AppText.text(detection.state == .plain
+                    ? "此 IPA 未加密，无需砸壳；请直接分享原始文件。"
+                    : "无法确认此 IPA 的加密布局，当前工作流不支持处理。"))
+            }
+        }
+        if let reason = FairPlayEnvironment.decryptionUnavailableReason {
+            return .unavailable(AppText.text(reason))
         }
         let meta = localMetadata[url]
         #if canImport(TestFlightKit)
@@ -302,14 +339,15 @@ final class FairPlayPresentation: ObservableObject {
         let tfIconURL: URL? = nil
         #endif
         let resolvedName = displayName.isEmpty ? (tfName ?? meta?.name ?? url.deletingPathExtension().lastPathComponent) : displayName
-        service.start(source: url, displayName: resolvedName, appName: resolvedName, jobID: nil, origin: .imported)
+        service.start(source: url, displayName: resolvedName, appName: resolvedName, jobID: job?.id,
+                      origin: job == nil ? .imported : .manual)
         guard let id = service.activeRecordID else {
             return .unavailable(AppText.text("无法启动解密任务，请稍后重试。"))
         }
-        let fallbackIcon = meta?.iconURL ?? tfIconURL
+        let fallbackIcon = job.flatMap({ DownloadManagerIcon.url($0) }) ?? meta?.iconURL ?? tfIconURL
         records.update(id: id) { record in
-            record.bundleID = meta?.bundleID ?? tfBundleID
-            record.version = meta?.version ?? tfVersion
+            record.bundleID = job?.app.bundleID ?? meta?.bundleID ?? tfBundleID
+            record.version = job?.app.version ?? meta?.version ?? tfVersion
             record.detection = detections[url]
         }
         Task.detached(priority: .utility) { [url, id, fallbackIcon] in
@@ -387,10 +425,8 @@ final class FairPlayPresentation: ObservableObject {
     }
 
     func protects(url: URL) -> Bool {
-        guard service.isRunning, let id = service.activeRecordID,
-              let record = records.records.first(where: { $0.id == id }) else { return false }
-        let size = cachedFileSize(of: url)
-        return record.sourceName == url.lastPathComponent && record.sourceBytes == size
+        guard service.isRunning else { return false }
+        return service.activeSourceURL == url.standardizedFileURL.resolvingSymlinksInPath()
     }
 
     func cancel() {

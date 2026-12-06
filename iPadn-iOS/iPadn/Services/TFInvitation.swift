@@ -28,3 +28,29 @@ struct TFInvitation: Equatable, Identifiable {
         code = String(path[2])
     }
 }
+
+/// A confirmation owns one immutable target until it is consumed or cancelled.
+/// Callers pass the same normalized account identifier used by the account model.
+struct TFInvitationConfirmation {
+    struct Pending: Equatable {
+        let invitation: TFInvitation
+        let accountIdentifier: String
+    }
+    private(set) var pending: Pending?
+
+    @discardableResult
+    mutating func offer(_ invitation: TFInvitation, accountIdentifier: String) -> Bool {
+        guard pending == nil, !accountIdentifier.isEmpty else { return false }
+        pending = Pending(invitation: invitation, accountIdentifier: accountIdentifier)
+        return true
+    }
+
+    mutating func cancel() { pending = nil }
+
+    mutating func confirm(accountIdentifier: String, isSignedIn: Bool) -> TFInvitation? {
+        defer { cancel() }
+        guard let selected = pending, isSignedIn,
+              selected.accountIdentifier == accountIdentifier else { return nil }
+        return selected.invitation
+    }
+}

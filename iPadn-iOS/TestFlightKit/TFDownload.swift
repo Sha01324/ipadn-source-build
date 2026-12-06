@@ -112,6 +112,9 @@ public enum TFDownload {
                            onForegroundFallback: (@Sendable () -> Void)? = nil,
                            refresh: (@Sendable () async -> Data?)? = nil,
                            log: @escaping @Sendable (String) -> Void) async throws -> Report {
+        let envelopeHeaders = ((try? JSONSerialization.jsonObject(with: context)) as? [String: Any])?["headers"] as? [String: String]
+        let nativeIdentity = identity.isEmpty ? (envelopeHeaders ?? [:]) : identity
+        let isolatedCookies = nativeIdentity["X-Apple-TestFlight-iOS"] == "1"
         let root = try buildDirectory(bundle: bundle, buildID: buildID)
         let work = root.appendingPathComponent(".work", isDirectory: true)
         try? FileManager.default.removeItem(at: work)
@@ -125,8 +128,8 @@ public enum TFDownload {
             metadataData = metadata
             log("install: using supplied metadata " + String(metadata.count) + " B")
         } else {
-            let client = try await TestFlightClient.fromStoreCookies(context, transport: transport(log: log),
-                                                                     options: options(headers: identity))
+            let client = try await TestFlightClient.fromStoreCookies(context, transport: transport(headers: nativeIdentity, log: log),
+                                                                     options: options(headers: nativeIdentity))
             log("install: client headers " + String(identity.count) + " ["
                 + identity.keys.sorted().joined(separator: ",") + "]")
             log("install: request for " + bundle)
@@ -165,7 +168,7 @@ public enum TFDownload {
         let transportURL = work.appendingPathComponent(bundle + "-transport.bin")
         let currentURL = url
         let transfer = try await TFTransfer.download(url: currentURL, to: transportURL,
-                                                     handle: handle, progress: progress,
+                                                     handle: handle, isolatedCookies: isolatedCookies, progress: progress,
                                                      onResume: { stage?("downloading") },
                                                      onForegroundFallback: onForegroundFallback,
                                                      refresh: {
@@ -393,6 +396,10 @@ public enum TFDownload {
     /// headers the session was created with — without `X-Apple-AMD-M` the install POST
     /// answers `500 {"data":null,"error":null}` with no explanation.
     static func options(headers: [String: String]) -> TestFlightOptions {
+        if headers["X-Apple-TestFlight-iOS"] == "1" {
+            return TestFlightOptions(headers: headers,
+                                     deviceModel: headers["X-Apple-Device-Model"] ?? "iPhone17,2", deviceName: "iPadn")
+        }
         var merged = headers
         merged["User-Agent"] = TFConstants.storeUserAgent
         merged["X-Apple-TestFlight-iOS"] = "0"
@@ -402,11 +409,13 @@ public enum TFDownload {
         return TestFlightOptions(headers: merged, deviceModel: TFConstants.macModel, deviceName: "iPadn")
     }
 
-    static func transport(log: @escaping @Sendable (String) -> Void) -> HTTPTransport {
-        { request in
+    static func transport(headers: [String: String] = [:], log: @escaping @Sendable (String) -> Void) -> HTTPTransport {
+        let isolatedCookies = headers["X-Apple-TestFlight-iOS"] == "1"
+        return { request in
             var request = request
             request.timeoutInterval = 60
-            let (data, http) = try await TFNet.data(for: request, cookieStorage: .shared, acceptCookies: true)
+            let (data, http) = try await TFNet.data(for: request, cookieStorage: isolatedCookies ? nil : .shared,
+                                                  acceptCookies: !isolatedCookies)
             let status = http.statusCode
             let host = request.url?.host ?? "?"
             let path = request.url?.path ?? "/"

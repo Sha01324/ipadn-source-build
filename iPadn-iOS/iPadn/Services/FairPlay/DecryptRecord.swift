@@ -91,6 +91,8 @@ struct DecryptRecord: Codable, Identifiable, Sendable {
 
     var id = UUID()
     var sourceJobID: UUID?
+    /// Documents-relative source key; resolve only through the store's validated, bounded lookup.
+    var sourcePath: String? = nil
     var sourceName: String
     var sourceBytes: Int
     var appName: String

@@ -136,6 +136,7 @@ enum FairPlayDecryptor {
         }
         defer { releaseActive() }
 
+        if isCancelled() { throw Failure.cancelled }
         guard let rawRoot = stagingRoot(allowBundle: allowBundleStaging) else {
             throw Failure.noStagingRoot
         }
@@ -156,25 +157,19 @@ enum FairPlayDecryptor {
         } catch {
             throw Failure.badArchive(error.localizedDescription)
         }
+        var paths = Set<String>()
         for entry in preflightArchive {
+            if isCancelled() { throw Failure.cancelled }
+            let normalized = entry.path.split(separator: "/").joined(separator: "/")
+            guard paths.count < 100_000, paths.insert(normalized).inserted else {
+                throw Failure.badArchive("ZIP 条目过多或含重复路径")
+            }
             guard isSafeZipEntryPath(entry.path) else {
                 throw Failure.badArchive("安装包内包含不安全的路径条目")
             }
-            if entry.type == .symlink {
-                var targetData = Data()
-                var oversized = false
-                _ = try? preflightArchive.extract(entry, bufferSize: 4096, skipCRC32: true) { chunk in
-                    if targetData.count + chunk.count > 4096 {
-                        oversized = true
-                    } else {
-                        targetData.append(chunk)
-                    }
-                }
-                guard !oversized,
-                      let targetPath = String(data: targetData, encoding: .utf8),
-                      isSafeRelativeSymlinkTarget(targetPath, fromEntryPath: entry.path) else {
-                    throw Failure.badArchive("安装包内包含越界符号链接")
-                }
+            // iOS IPA processing deliberately does not materialize archive symlinks.
+            guard entry.type != .symlink else {
+                throw Failure.badArchive("此工作流不支持含符号链接的 IPA")
             }
             let entryBytes = Int64(clamping: entry.uncompressedSize)
             let (sum, overflow) = declaredUncompressed.addingReportingOverflow(entryBytes)
@@ -200,7 +195,9 @@ enum FairPlayDecryptor {
         report(FairPlayProgress(phase: "解包安装包", fraction: 0, detail: ipaURL.lastPathComponent))
         log(FairPlayLine(kind: .phase, text: "UNPACK \(ipaURL.lastPathComponent) (\(sourceSize) B)"))
         do {
-            try manager.unzipItem(at: ipaURL, to: work)
+            try unpack(preflightArchive, to: work, limit: maxArchiveExpandedBytes, isCancelled: isCancelled)
+        } catch Failure.cancelled {
+            throw Failure.cancelled
         } catch {
             throw Failure.badArchive(error.localizedDescription)
         }
@@ -344,20 +341,21 @@ enum FairPlayDecryptor {
         try? manager.createDirectory(at: outDir, withIntermediateDirectories: true)
         let partial = failed > 0 || stillEncrypted > 0
         let suffix = partial ? "-PARTIAL" : "-decrypted"
-        let output = outDir.appendingPathComponent("\(stem)\(suffix).ipa")
-        let temp = outDir.appendingPathComponent("\(stem)\(suffix).ipa.tmp")
-        try? manager.removeItem(at: temp)
+        // A retry never overwrites an earlier output (or an input already in Decrypted).
+        let output = outDir.appendingPathComponent("\(stem)\(suffix)-\(UUID().uuidString).ipa")
+        let temp = outDir.appendingPathComponent(".\(UUID().uuidString).ipa.tmp")
+        defer { try? manager.removeItem(at: temp) }
         do {
-            try pack(directory: work, to: temp)
+            try pack(directory: work, to: temp, isCancelled: isCancelled)
+        } catch Failure.cancelled {
+            throw Failure.cancelled
         } catch {
-            try? manager.removeItem(at: temp)
             throw Failure.packFailed(error.localizedDescription)
         }
         if isCancelled() {
             try? manager.removeItem(at: temp)
             throw Failure.cancelled
         }
-        try? manager.removeItem(at: output)
         do {
             try manager.moveItem(at: temp, to: output)
         } catch {
@@ -384,6 +382,10 @@ enum FairPlayDecryptor {
             log(FairPlayLine(kind: .warn, text: "verify skipped: \(error.localizedDescription)"))
         }
 
+        if isCancelled() {
+            try? manager.removeItem(at: output)
+            throw Failure.cancelled
+        }
         report(FairPlayProgress(phase: "完成", fraction: 1, detail: output.lastPathComponent))
         return Outcome(outputURL: output, decrypted: decrypted, plain: plain, failed: failed,
                        machO: after.count, elapsed: Date().timeIntervalSince(started),
@@ -539,7 +541,46 @@ enum FairPlayDecryptor {
         return copied
     }
 
-    private static func pack(directory: URL, to output: URL) throws {
+    static func unpack(_ archive: Archive, to root: URL, limit: Int64,
+                       isCancelled: () -> Bool) throws {
+        let manager = FileManager.default
+        var total: Int64 = 0
+        for entry in archive {
+            if isCancelled() { throw Failure.cancelled }
+            let path = entry.path.split(separator: "/").joined(separator: "/")
+            guard isSafeZipEntryPath(entry.path), entry.type != .symlink,
+                  let destination = safeChildURL(in: root, relative: path) else {
+                throw Failure.badArchive("不支持的 ZIP 路径或符号链接")
+            }
+            if entry.type == .directory {
+                try manager.createDirectory(at: destination, withIntermediateDirectories: true)
+                continue
+            }
+            try manager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+            guard manager.createFile(atPath: destination.path, contents: nil) else {
+                throw Failure.badArchive("无法创建解压文件")
+            }
+            let handle = try FileHandle(forWritingTo: destination)
+            defer { try? handle.close() }
+            var written: UInt64 = 0
+            let crc = try archive.extract(entry, bufferSize: 64 * 1024) { chunk in
+                if isCancelled() { throw Failure.cancelled }
+                guard Int64(chunk.count) <= limit - total,
+                      UInt64(chunk.count) <= entry.uncompressedSize - written else {
+                    throw Failure.badArchive("实际解压体积超过安全预算或 ZIP 声明")
+                }
+                total += Int64(chunk.count)
+                written += UInt64(chunk.count)
+                try handle.write(contentsOf: chunk)
+            }
+            guard written == entry.uncompressedSize, crc == entry.checksum else {
+                throw Failure.badArchive("ZIP 长度或 CRC 校验失败")
+            }
+            try manager.setAttributes(entry.fileAttributes, ofItemAtPath: destination.path)
+        }
+    }
+
+    private static func pack(directory: URL, to output: URL, isCancelled: () -> Bool) throws {
         let manager = FileManager.default
         try? manager.removeItem(at: output)
         let archive = try Archive(url: output, accessMode: .create)
@@ -551,6 +592,7 @@ enum FairPlayDecryptor {
         let basePath = directory.resolvingSymlinksInPath().standardizedFileURL.path
         let basePrefix = basePath.hasSuffix("/") ? basePath : basePath + "/"
         for case let url as URL in walker {
+            if isCancelled() { throw Failure.cancelled }
             let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
             if values?.isSymbolicLink == true {
                 walker.skipDescendants()
@@ -562,6 +604,10 @@ enum FairPlayDecryptor {
             let relative = String(itemPath.dropFirst(basePrefix.count))
             guard PackageService.isSafeArchivePath(relative) else { continue }
             try archive.addEntry(with: relative, fileURL: url, compressionMethod: .deflate)
+            let bytes = (try manager.attributesOfItem(atPath: output.path)[.size] as? NSNumber)?.int64Value ?? 0
+            guard bytes <= 16 * 1024 * 1024 * 1024 + 256 * 1024 * 1024 else {
+                throw Failure.packFailed("输出 ZIP 超过安全体积预算")
+            }
         }
     }
 

@@ -53,6 +53,20 @@ enum FairPlayEnvironment {
         Bundle.main.bundleURL.appendingPathComponent("fpstage", isDirectory: true)
     }
 
+    /// A local capability check, not proof that fairplayd will accept an IPA license.
+    static var decryptionUnavailableReason: String? {
+        #if targetEnvironment(simulator)
+        return "模拟器不支持设备 FairPlay 解密，请使用兼容的 iOS 真机。"
+        #elseif os(iOS) && arch(arm64)
+        guard let group = groupContainer(), isWritable(group) else {
+            return "当前签名没有可写的 App Group 容器，无法进行 FairPlay 解密。"
+        }
+        return nil
+        #else
+        return "当前设备或架构不支持 iOS FairPlay 解密。"
+        #endif
+    }
+
     static var mremapSymbolResolved: Bool {
         #if canImport(Darwin)
         guard let handle = dlopen(nil, RTLD_NOW) else { return false }
@@ -69,6 +83,12 @@ enum FairPlayEnvironment {
 
     static var documentsDirectory: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+
+    static func sourceKey(_ url: URL) -> String {
+        let path = url.standardizedFileURL.resolvingSymlinksInPath().path
+        let prefix = documentsDirectory.standardizedFileURL.resolvingSymlinksInPath().path + "/"
+        return path.hasPrefix(prefix) ? String(path.dropFirst(prefix.count)) : path
     }
 
     static func isWritable(_ url: URL) -> Bool {

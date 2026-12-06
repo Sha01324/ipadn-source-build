@@ -37,6 +37,13 @@ struct DownloadsView: View {
         let job: DownloadJob?
     }
     @State private var inspectingPackage: PackageInspectTarget?
+    private struct DownloadedDecryptTarget: Identifiable {
+        let id = UUID()
+        let file: URL
+        let job: DownloadJob?
+        let name: String
+    }
+    @State private var downloadedDecrypt: DownloadedDecryptTarget?
     @State private var editing = false
     @State private var selection = Set<SelectionItem>()
     @State private var actionBusy = false
@@ -342,7 +349,7 @@ struct DownloadsView: View {
                                     }
                                 }
                                 Section { ShareLink(item: file) { Label("导出文件", systemImage: "square.and.arrow.up") } }
-                                if store.settings.proMode {
+                                if file.pathExtension.lowercased() == "ipa" {
                                     decryptSection(job: job, file: file)
                                 }
                             }
@@ -380,6 +387,16 @@ struct DownloadsView: View {
                 try await store.removeDownloadsBatchImmediately(jobIDs: jobIDs)
                 #endif
             }
+        }
+        .sheet(item: $downloadedDecrypt) { target in
+            NavigationStack {
+                DownloadedIPADecryptView(file: target.file, job: target.job, displayName: target.name)
+                    .toolbar { ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { downloadedDecrypt = nil }
+                    } }
+            }
+            .environmentObject(store)
+            .environmentObject(manager)
         }
         .sheet(item: $inspectingPackage) { target in
             NavigationStack {
@@ -516,40 +533,20 @@ struct DownloadsView: View {
         }
     }
     private func startDecrypt(_ job: DownloadJob) {
-        guard store.settings.proMode, job.status == .completed, manager.fileURL(job) != nil else { return }
-        openPackage(.source(job.id), start: job.id)
+        guard job.status == .completed, let file = manager.fileURL(job),
+              file.pathExtension.lowercased() == "ipa" else { return }
+        downloadedDecrypt = DownloadedDecryptTarget(file: file, job: job, name: job.app.name)
     }
     @ViewBuilder private func decryptSection(job: DownloadJob, file: URL) -> some View {
-        let record = packageRecord(job)
-        Section("应用包") {
-            LabeledContent(
-                "原始 IPA",
-                value: packages.detecting.contains(file)
-                    ? AppText.text("正在检查…")
-                    : PackageStage.detection(packages.detections[file] ?? record?.detection)
-            )
-            .task(id: file) { await packages.detect(file) }
-            if let record {
-                let style = DecryptOutcomeStyle(record)
-                LabeledContent("最近处理", value: style.title)
-                if style == .running {
-                    Button("查看解密进度", systemImage: "circle.dotted") { openPackage(.record(record.id)) }
-                } else if style == .success && packages.currentOutput(record) != nil {
-                    Button("查看解密结果", systemImage: "lock.open") { openPackage(.record(record.id)) }
-                } else if style == .partial && packages.currentOutput(record) != nil {
-                    Button("查看部分成功产物", systemImage: "exclamationmark.triangle") { openPackage(.record(record.id)) }
-                } else {
-                    Button("查看处理记录", systemImage: "clock") { openPackage(.record(record.id)) }
-                    if packages.detections[file]?.state != .plain {
-                        Button("重新解密", systemImage: "lock.open") { startDecrypt(job) }
-                            .accessibilityIdentifier("download.details.decrypt")
-                    }
-                }
-            } else if packages.detections[file]?.state != .plain {
-                Button("解密 IPA", systemImage: "lock.open") { startDecrypt(job) }
-                    .accessibilityIdentifier("download.details.decrypt")
+        Section("砸壳 / 解密") {
+            LabeledContent("原始 IPA", value: PackageStage.detection(packages.detections[file]))
+                .task(id: file) { await packages.detect(file) }
+            NavigationLink {
+                DownloadedIPADecryptView(file: file, job: job, displayName: job.app.name)
+            } label: {
+                Label("砸壳 / 解密 IPA", systemImage: "lock.open")
             }
-            Button("查看原始 IPA", systemImage: "shippingbox") { openPackage(.source(job.id)) }
+            .accessibilityIdentifier("download.details.decrypt")
         }
     }
     private func shareAction(_ job: DownloadJob) -> [RevealAction] {
@@ -735,21 +732,9 @@ struct DownloadsView: View {
                                                 inspectingPackage = PackageInspectTarget(file: file, job: job)
                                             }
                                         }
-                                        if store.settings.proMode, job.status == .completed, job.rawFormat == nil, manager.fileURL(job) != nil {
-                                            if let record = packageRecord(job) {
-                                                let style = DecryptOutcomeStyle(record)
-                                                if style == .running {
-                                                    Button("查看解密进度", systemImage: "circle.dotted") { openPackage(.record(record.id)) }
-                                                } else if style == .success && packages.currentOutput(record) != nil {
-                                                    Button("查看解密结果", systemImage: "lock.open") { openPackage(.record(record.id)) }
-                                                } else if style == .partial && packages.currentOutput(record) != nil {
-                                                    Button("查看部分成功产物", systemImage: "exclamationmark.triangle") { openPackage(.record(record.id)) }
-                                                } else {
-                                                    Button("重新解密", systemImage: "lock.open") { startDecrypt(job) }
-                                                }
-                                            } else {
-                                                Button("解密 IPA", systemImage: "lock.open") { startDecrypt(job) }
-                                            }
+                                        if job.status == .completed, let file = manager.fileURL(job), file.pathExtension.lowercased() == "ipa" {
+                                            Button("砸壳 / 解密 IPA", systemImage: "lock.open") { startDecrypt(job) }
+                                                .accessibilityIdentifier("download.decrypt." + job.id.uuidString)
                                         }
                                         if let file = manager.fileURL(job) {
                                             Button("导出文件", systemImage: "square.and.arrow.up") { share = SharedFile(url: manager.exportURL(job) ?? file) }
@@ -1184,37 +1169,12 @@ struct DownloadsView: View {
                     }
                 }
 
-                if store.settings.proMode {
-                    Section("解密") {
-                        if let record {
-                            let style = DecryptOutcomeStyle(record)
-                            if style == .running {
-                                Button("查看解密进度", systemImage: "circle.dotted") {
-                                    inspectingTFItem = nil
-                                    openPackage(.record(record.id))
-                                }
-                            } else if style == .success && packages.currentOutput(record) != nil {
-                                Button("查看解密结果", systemImage: "lock.open") {
-                                    inspectingTFItem = nil
-                                    openPackage(.record(record.id))
-                                }
-                            } else {
-                                Button("解密 IPA", systemImage: "lock.open") {
-                                    inspectingTFItem = nil
-                                    openPackage(.file(item.fileURL))
-                                    packages.requestStart(url: item.fileURL)
-                                }
-                            }
-                        } else {
-                            Button("解密 IPA", systemImage: "lock.open") {
-                                inspectingTFItem = nil
-                                openPackage(.file(item.fileURL))
-                                packages.requestStart(url: item.fileURL)
-                            }
-                        }
-                        Button("查看原始 IPA", systemImage: "shippingbox") {
-                            inspectingTFItem = nil
-                            openPackage(.file(item.fileURL))
+                if item.fileURL.pathExtension.lowercased() == "ipa" {
+                    Section("砸壳 / 解密") {
+                        NavigationLink {
+                            DownloadedIPADecryptView(file: item.fileURL, job: nil, displayName: item.displayName)
+                        } label: {
+                            Label("砸壳 / 解密 IPA", systemImage: "lock.open")
                         }
                     }
                 }
@@ -1267,28 +1227,11 @@ struct DownloadsView: View {
                     Button("安装包信息", systemImage: "doc.text.magnifyingglass") {
                         inspectingPackage = PackageInspectTarget(file: item.fileURL, job: nil)
                     }
-                    if store.settings.proMode {
-                        if let record {
-                            let style = DecryptOutcomeStyle(record)
-                            if style == .running {
-                                Button("查看解密进度", systemImage: "circle.dotted") { openPackage(.record(record.id)) }
-                            } else if style == .success && packages.currentOutput(record) != nil {
-                                Button("查看解密结果", systemImage: "lock.open") { openPackage(.record(record.id)) }
-                            } else {
-                                Button("解密 IPA", systemImage: "lock.open") {
-                                    openPackage(.file(item.fileURL))
-                                    packages.requestStart(url: item.fileURL)
-                                }
-                            }
-                        } else {
-                            Button("解密 IPA", systemImage: "lock.open") {
-                                openPackage(.file(item.fileURL))
-                                packages.requestStart(url: item.fileURL)
-                            }
+                    if item.fileURL.pathExtension.lowercased() == "ipa" {
+                        Button("砸壳 / 解密 IPA", systemImage: "lock.open") {
+                            downloadedDecrypt = DownloadedDecryptTarget(file: item.fileURL, job: nil, name: item.displayName)
                         }
-                        Button("查看原始 IPA", systemImage: "shippingbox") {
-                            openPackage(.file(item.fileURL))
-                        }
+                        .accessibilityIdentifier("download.tf.decrypt." + item.id)
                     }
                     Button("导出文件", systemImage: "square.and.arrow.up") {
                         share = SharedFile(url: item.fileURL)
@@ -1821,6 +1764,111 @@ private struct AddDownloadSheet: View {
                 }
             }
             .ignoresSafeArea()
+        }
+    }
+}
+
+/// Download entry point only; progress, errors, verification and export retain the existing detail UI.
+private struct DownloadedIPADecryptView: View {
+    let file: URL
+    let job: DownloadJob?
+    let displayName: String
+    @ObservedObject private var ui = FairPlayPresentation.shared
+    @ObservedObject private var service = FairPlayHub.shared.service
+    @ObservedObject private var records = DecryptRecordStore.shared
+    @State private var reason: String?
+    @State private var deviceReason: String?
+    @State private var openedRecord: UUID?
+    @State private var showingRecord = false
+
+    private var detection: IPADetection? { ui.detections[file] }
+    private var latest: DecryptRecord? { ui.attempts(url: file, jobID: job?.id).first }
+
+    var body: some View {
+        List {
+            Section {
+                Label(displayName.isEmpty ? file.lastPathComponent : displayName, systemImage: "shippingbox")
+                LabeledContent("原始 IPA", value: ui.detecting.contains(file)
+                    ? AppText.text("正在检查…") : PackageStage.detection(detection))
+                if let note = detection?.note { Text(verbatim: note).font(.footnote).foregroundStyle(.secondary) }
+            }
+            Section {
+                if detection?.state == .plain {
+                    Label("无需解密", systemImage: "info.circle")
+                    Text("这份 IPA 未加密，可以直接保存或分享原始文件。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                } else {
+                    if let deviceReason { Text(verbatim: deviceReason).font(.subheadline).foregroundStyle(.secondary) }
+                    if detection?.state == .unknown {
+                        Text("无法确认此 IPA 的加密布局，当前工作流不支持处理。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    Button("砸壳 / 解密 IPA", systemImage: "lock.open", action: start)
+                        .disabled(detection?.state != .encrypted || deviceReason != nil || service.isRunning)
+                        .accessibilityIdentifier("downloaded-ipa.decrypt.start")
+                }
+                if service.isRunning && !ui.protects(url: file) {
+                    Text("当前已有其他解密任务，请等待完成；不会切换或取消该任务。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                if let reason { Text(verbatim: reason).font(.subheadline).foregroundStyle(.secondary) }
+            } header: {
+                Text("砸壳 / 解密")
+            } footer: {
+                Text("仅处理你拥有或获授权的 IPA。需兼容 iOS 真机、有效 App Group 签名、包内匹配的 SC_Info/SINF 及系统 FairPlay 授权；不需要配对文件，也不会自动登录账号。原始文件保持不变，产物另存为新 IPA。")
+            }
+            if let latest {
+                Section("最近处理") {
+                    Label(DecryptOutcomeStyle(latest).title, systemImage: DecryptOutcomeStyle(latest).symbol)
+                        .foregroundStyle(DecryptOutcomeStyle(latest).color)
+                    NavigationLink {
+                        DecryptDetailView(recordID: latest.id, retry: start)
+                    } label: {
+                        Label(latest.state == .running ? "查看解密进度" : "查看处理结果", systemImage: "lock.open")
+                    }
+                }
+            }
+            Section {
+                ShareLink(item: file) { Label("导出原始 IPA", systemImage: "square.and.arrow.up") }
+                Button("重新检查加密状态", systemImage: "arrow.clockwise") {
+                    Task { await ui.detect(file, force: true) }
+                }.disabled(ui.detecting.contains(file) || ui.protects(url: file))
+                NavigationLink { DecryptHelpView() } label: {
+                    Label("使用说明与兼容性", systemImage: "questionmark.circle")
+                }
+            }
+        }
+        .toolPage()
+        .navigationTitle("砸壳 / 解密")
+        .navigationBarTitleDisplayMode(.inline)
+        .task(id: file) {
+            deviceReason = FairPlayEnvironment.decryptionUnavailableReason
+            await ui.detect(file)
+            await ui.loadMetadata(for: file)
+        }
+        .compatibleOnChange(of: service.phase) { phase in
+            if phase != .running { ui.markFilesChanged(); ui.captureOutputIdentity() }
+        }
+        .navigationDestination(isPresented: $showingRecord) {
+            if let openedRecord { DecryptDetailView(recordID: openedRecord, retry: start) }
+        }
+        .navigationDestination(for: PackageRoute.self) { route in
+            switch route {
+            case .record(let id): DecryptDetailView(recordID: id, retry: start)
+            case .log(let id): DecryptLogView(recordID: id)
+            case .help: DecryptHelpView()
+            case .source(let id): PackageSourceDetailView(jobID: id)
+            case .file(let url), .unlinked(let url): PackageSourceDetailView(file: url)
+            default: DecryptHelpView()
+            }
+        }
+    }
+
+    private func start() {
+        reason = nil
+        switch ui.startDownloadedDecrypt(url: file, displayName: displayName, job: job) {
+        case .started(let id): openedRecord = id; showingRecord = true
+        case .unavailable(let message): reason = message
         }
     }
 }

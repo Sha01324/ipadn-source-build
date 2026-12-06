@@ -94,6 +94,10 @@ struct TestFlightHomeView: View {
     var body: some View {
         List {
             Section {
+                NavigationLink(destination: TFDiscoverView()) {
+                    Label("可加入的 TestFlight", systemImage: "safari")
+                }
+                .accessibilityIdentifier("tf.discover")
                 Button {
                     invitationError = ""
                     guard model.isSignedIn else {
@@ -410,7 +414,7 @@ struct TestFlightHomeView: View {
         Section {
             EmptyState(
                 title: "连接 TestFlight",
-                message: "复用当前 iPadn 账号凭据；仅在 Apple 要求时输入验证码。有效会话会安全保存并在下次恢复，失效后需重新验证。",
+                message: "优先使用已登录的 App Store 会话连接，不重新提交密码。仅在凭据失效或 Apple 要求时重新验证；有效会话会安全保存并在下次恢复。",
                 symbol: "airplane",
                 actionTitle: "连接 TestFlight",
                 action: { model.start(storeAccountDsid: selectedAppleAccount?.dsid ?? "") }
@@ -908,7 +912,7 @@ struct TestFlightHomeView: View {
         }
     }
 
-    // MARK: - Account Switching (Instant L3 -> L2 -> Controlled Auto-L1)
+    // MARK: - Account Switching (L3 -> L2 -> AppStore session bridge)
 
     private func requestAccountSwitch(_ target: SwitchTarget) {
         if model.hasActiveDownloads {
@@ -997,7 +1001,7 @@ struct TFActiveDownloadItem: Identifiable, Equatable {
     }
 }
 
-// MARK: - Shared Process-Wide ViewModel (Zero-Reload Navigation + L3 -> L2 -> Controlled L1)
+// MARK: - Shared Process-Wide ViewModel (Zero-Reload Navigation + L3 -> L2 -> AppStore)
 
 @MainActor
 final class TFHomeModel: ObservableObject {
@@ -1083,13 +1087,16 @@ final class TFHomeModel: ObservableObject {
     private var detailTask: Task<Void, Never>?
     private var hydrateTask: Task<Void, Never>?
     private var restoreTask: Task<Void, Never>?
+    private var restoreRunID: UUID?
+    private weak var storeAccountSource: AppleService?
+    private var bridgeReauthenticationRequired: [String: String] = [:]
     private var accountEpoch = 0
     private var session: TFSession?
     private var context: TFContext?
     private var bootstrapped = false
     /// Tracks recent catalog sync per dsid so re-entering or toggling accounts within 5 min is 0ms.
     private var lastSyncedAt: [String: Date] = [:]
-    /// Guards automatic first-time sign-in so each account tries at most ONCE per launch (anti-503).
+    /// One automatic AppStore bridge attempt per account per launch; GSA is always explicit.
     private var attemptedAutoSignInEmails: Set<String> = []
     private var productsCache: [String: String] = UserDefaults.standard.dictionary(forKey: "tf.products") as? [String: String] ?? [:]
     private var resolvedProductURLs: [String: URL] = [:]
@@ -1240,9 +1247,10 @@ final class TFHomeModel: ObservableObject {
         proxyBypassed = TFNet.didBypassProxy
     }
 
-    // MARK: - Bootstrap & Silent Session Restoration (L3 -> L2 -> Single Auto-L1)
+    // MARK: - Bootstrap & Silent Session Restoration (L3 -> L2 -> AppStore bridge)
 
     func bootstrapIfNeeded(using accountStore: TFAccountStore) {
+        storeAccountSource = accountStore.apple
         networkMode = TFNet.mode
         TFSessionStore.prune(keepingAccounts: accountStore.apple.accounts)
 
@@ -1284,9 +1292,8 @@ final class TFHomeModel: ObservableObject {
             TFSessionStore.lastAccountEmail = account.id
             accountSummary = accountRosterSummary + " | using " + TFHomeModel.mask(account.id)
                 + (picked == nil ? " (active)" : " (--tf-account)")
-            // Only attempt silent L3/L2 restoration on launch; never auto-fire GSA L1 (2FA)
-            // unless explicitly driven by a DEBUG `--tf-account=` automation launch.
-            hydrateAndRestore(email: account.id, storeAccountDsid: account.dsid, allowAutoSignIn: picked != nil)
+            // Restore TF first, then bridge the existing AppStore session. Never auto-fire GSA/2FA.
+            hydrateAndRestore(email: account.id, storeAccountDsid: account.dsid)
         } else {
             pageState = .noAccount
         }
@@ -1368,10 +1375,9 @@ final class TFHomeModel: ObservableObject {
             return
         }
         TFSessionStore.lastAccountEmail = newEmail
-        // Switching accounts only restores silently via L3 (Keychain) / L2 (10-cookie jar);
-        // GSA L1 sign-in always requires 2FA and must wait for explicit user confirmation.
+        // Restore TF first, then bridge AppStore credentials; GSA still requires a user action.
         hydrateAndRestore(email: newEmail, storeAccountDsid: storeAccountDsid,
-                          previousDsid: previousDsid, allowAutoSignIn: false)
+                          previousDsid: previousDsid)
     }
 
     func invalidateDeletedAccount(email deletedEmail: String, dsid deletedDsid: String) {
@@ -1389,11 +1395,12 @@ final class TFHomeModel: ObservableObject {
         if session != nil {
             Task { await refreshCatalog(force: true) }
         } else {
-            hydrateAndRestore(email: email, storeAccountDsid: storeAccountDsid, allowAutoSignIn: false)
+            hydrateAndRestore(email: email, storeAccountDsid: storeAccountDsid)
         }
     }
 
     func clearPersistedSession(storeAccountDsid: String) {
+        bridgeReauthenticationRequired.removeValue(forKey: AppleAccount.normalizedIdentifier(email))
         let dsid = session?.dsid ?? storeAccountDsid
         accountEpoch += 1
         cancelInvitation()
@@ -1421,10 +1428,9 @@ final class TFHomeModel: ObservableObject {
         append("已清除当前账号的 TestFlight 持久会话")
     }
 
-    /// 0ms render from cache -> L3 (Keychain session) -> L2 (AccountScope 10-cookie snapshot)
-    /// -> controlled single-attempt auto-L1 when credentials exist and no persisted session yet.
+    /// L3 -> L2 -> existing AppStore credentials. Never silently starts password/GSA login.
     private func hydrateAndRestore(email: String, storeAccountDsid: String,
-                                   previousDsid: String? = nil, allowAutoSignIn: Bool) {
+                                   previousDsid: String? = nil) {
         let stored = TFSessionStore.load(dsid: storeAccountDsid, email: email)
         let targetDsid = stored?.dsid ?? storeAccountDsid
         let cachedCatalog: [TFBetaApp]? = targetDsid.isEmpty ? nil : TFSessionStore.loadCachedCatalog(dsid: targetDsid)
@@ -1452,6 +1458,17 @@ final class TFHomeModel: ObservableObject {
         if let stored {
             let candidateSession = stored.tfSession
             let rebuiltContext: TFContext? = {
+                if stored.baseHeaders["X-Apple-TestFlight-iOS"] == "1",
+                   let apple = storeAccountSource,
+                   let account = apple.accounts.first(where: {
+                       AppleAccount.normalizedIdentifier($0.id) == AppleAccount.normalizedIdentifier(email)
+                   }) {
+                    return try? TFStoreAccountBridge.context(
+                        snapshot: .init(account: account, guid: apple.guid),
+                        expectedEmail: email, expectedDSID: stored.dsid, proof: stored.baseHeaders,
+                        cookies: stored.bridgeCookies ?? AccountScope.cookies(for: stored.dsid)
+                    )
+                }
                 guard let amdm = stored.amdm, !amdm.isEmpty else { return nil }
                 return try? TFLogin.restoreContextFromSnapshot(
                     dsid: stored.dsid,
@@ -1480,17 +1497,20 @@ final class TFHomeModel: ObservableObject {
             restoreTask?.cancel()
             isRestoringSilently = true
             let epoch = accountEpoch
+            let restoreID = UUID()
+            restoreRunID = restoreID
             restoreTask = Task { [weak self] in
                 guard let self else { return }
                 defer {
                     Task { @MainActor in
-                        if self.accountEpoch == epoch { self.isRestoringSilently = false }
+                        if self.accountEpoch == epoch && self.restoreRunID == restoreID { self.isRestoringSilently = false }
                     }
                 }
                 let append: @Sendable (String) -> Void = { line in
-                    TFLog.append(line)
                     Task { @MainActor in
-                        if self.accountEpoch == epoch { self.push(line) }
+                        guard self.accountEpoch == epoch, self.restoreRunID == restoreID else { return }
+                        TFLog.append(line)
+                        self.push(line)
                     }
                 }
                 append("restore: 尝试恢复 dsid …" + String(stored.dsid.suffix(4)))
@@ -1500,7 +1520,7 @@ final class TFHomeModel: ObservableObject {
                     let catalog = try await TFAPI.catalog(session: candidateSession, log: append)
                     guard !Task.isCancelled else { return }
                     await MainActor.run {
-                        guard self.accountEpoch == epoch else { return }
+                        guard self.accountEpoch == epoch && self.restoreRunID == restoreID else { return }
                         self.applyCatalogSuccess(
                             catalog: catalog,
                             session: candidateSession,
@@ -1518,7 +1538,7 @@ final class TFHomeModel: ObservableObject {
                     append("restore: L3 未通过（" + TFLogin.shortDescription(error) + "）")
                     if !isSessionExpiredError(error) {
                         await MainActor.run {
-                            guard self.accountEpoch == epoch else { return }
+                            guard self.accountEpoch == epoch && self.restoreRunID == restoreID else { return }
                             self.session = candidateSession
                             self.context = rebuiltContext
                             self.pageState = .catalogUnavailable
@@ -1530,11 +1550,11 @@ final class TFHomeModel: ObservableObject {
                 // L2: Mint fresh session from AccountScope 10-cookie snapshot without 2FA.
                 if let ctx = rebuiltContext {
                     do {
-                        let freshSession = try await TFAPI.authenticate(context: ctx, log: append)
+                        let freshSession = try await TFAPI.authenticate(context: ctx, log: { _ in })
                         let catalog = try await TFAPI.catalog(session: freshSession, log: append)
                         guard !Task.isCancelled else { return }
                         await MainActor.run {
-                            guard self.accountEpoch == epoch else { return }
+                            guard self.accountEpoch == epoch && self.restoreRunID == restoreID else { return }
                             let persisted = TFSessionStore.save(session: freshSession, context: ctx, email: email)
                             self.persistenceWarning = persisted ? nil : AppText.text("本次连接可用，但会话未能保存到钥匙串，重启后可能需要重新验证。")
                             self.applyCatalogSuccess(
@@ -1554,7 +1574,7 @@ final class TFHomeModel: ObservableObject {
                         append("restore: L2 无感续期未通过（" + TFLogin.shortDescription(error) + "）")
                         if !isSessionExpiredError(error) {
                             await MainActor.run {
-                                guard self.accountEpoch == epoch else { return }
+                                guard self.accountEpoch == epoch && self.restoreRunID == restoreID else { return }
                                 self.session = nil
                                 self.context = ctx
                                 self.pageState = .catalogUnavailable
@@ -1566,34 +1586,27 @@ final class TFHomeModel: ObservableObject {
 
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
-                    guard self.accountEpoch == epoch else { return }
+                    guard self.accountEpoch == epoch && self.restoreRunID == restoreID else { return }
                     self.session = nil
                     self.context = nil
-                    if allowAutoSignIn {
-                        self.triggerControlledAutoSignInIfEligible(storeAccountDsid: storeAccountDsid)
-                    } else {
-                        self.pageState = .sessionExpired
-                    }
+                    self.triggerControlledAutoSignInIfEligible(storeAccountDsid: storeAccountDsid, preferTFSnapshot: false)
                 }
             }
             return
         }
 
-        // No persisted Keychain session yet -> automatically start login flow ONCE if credentials exist.
-        if allowAutoSignIn {
-            triggerControlledAutoSignInIfEligible(storeAccountDsid: storeAccountDsid)
-        }
+        triggerControlledAutoSignInIfEligible(storeAccountDsid: storeAccountDsid)
     }
 
-    private func triggerControlledAutoSignInIfEligible(storeAccountDsid: String) {
+    private func triggerControlledAutoSignInIfEligible(storeAccountDsid: String, preferTFSnapshot: Bool = true) {
         let normalized = AppleAccount.normalizedIdentifier(email)
-        guard !normalized.isEmpty, !password.isEmpty,
+        guard !normalized.isEmpty, !isUsingCustomSignIn,
               !attemptedAutoSignInEmails.contains(normalized) else {
             pageState = apps.isEmpty ? .readyToSignIn : .sessionExpired
             return
         }
         attemptedAutoSignInEmails.insert(normalized)
-        start(storeAccountDsid: storeAccountDsid)
+        connectStoreAccount(storeAccountDsid: storeAccountDsid, preferTFSnapshot: preferTFSnapshot)
     }
 
     private func applyCatalogSuccess(catalog: [TFBetaApp], session: TFSession, context: TFContext?,
@@ -1615,12 +1628,105 @@ final class TFHomeModel: ObservableObject {
         self.scheduleDetailAndIconFetch(for: sorted, session: session, force: false, log: log)
     }
 
-    // MARK: - Sign-In (L1: GSA + 2FA)
+    // MARK: - Existing AppStore credentials, then explicit GSA/2FA fallback
 
     func start(storeAccountDsid: String = "") {
+        let key = AppleAccount.normalizedIdentifier(email)
+        let currentToken = storeAccountSource?.accounts.first(where: {
+            AppleAccount.normalizedIdentifier($0.id) == key
+        })?.passwordToken
+        let rejectedToken = bridgeReauthenticationRequired[key]
+        if isUsingCustomSignIn || (rejectedToken != nil && rejectedToken == currentToken) {
+            if password.isEmpty {
+                isUsingCustomSignIn = true
+                pageState = .customSignIn
+                return
+            }
+            startReauthentication(storeAccountDsid: storeAccountDsid)
+        } else {
+            connectStoreAccount(storeAccountDsid: storeAccountDsid)
+        }
+    }
+
+    private func connectStoreAccount(storeAccountDsid: String, preferTFSnapshot: Bool = true) {
+        guard phase == .idle else { return }
+        let expectedEmail = email
+        let key = AppleAccount.normalizedIdentifier(expectedEmail)
+        guard let apple = storeAccountSource,
+              let account = apple.accounts.first(where: { AppleAccount.normalizedIdentifier($0.id) == key }),
+              account.dsid == storeAccountDsid else {
+            pageState = .authFailed("找不到匹配的 App Store 账号，请先在账号页登录，或选择其他账号登录。", .standard)
+            return
+        }
+        let snapshot = TFStoreAccountBridge.Snapshot(account: account, guid: apple.guid)
+        let runID = UUID()
+        let epoch = accountEpoch
+        signInRunID = runID
+        restoreRunID = nil
+        restoreTask?.cancel()
+        isRestoringSilently = false
+        task?.cancel()
+        phase = .working
+        pageState = .authenticating("使用已登录的 App Store 账号连接…")
+        let cookies = preferTFSnapshot ? AccountScope.cookies(for: account.dsid) : nil
+        task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.accountEpoch == epoch, self.signInRunID == runID, self.phase == .working {
+                    self.phase = .idle
+                    self.pageState = self.apps.isEmpty ? .readyToSignIn : .sessionExpired
+                }
+            }
+            do {
+                let (context, session) = try await TFStoreAccountBridge.connect(
+                    snapshot: snapshot, expectedEmail: expectedEmail, expectedDSID: storeAccountDsid,
+                    cookies: cookies,
+                    loadProof: { try await apple.signer.storeProofHeaders(guid: snapshot.guid, useCache: true) },
+                    // TFAPI diagnostics include partial proof values; bridge never forwards them.
+                    authenticate: { try await TFAPI.authenticate(context: $0, log: { _ in }) }
+                )
+                guard !Task.isCancelled, self.accountEpoch == epoch, self.signInRunID == runID,
+                      apple.guid == snapshot.guid,
+                      let authenticatedAccount = apple.accounts.first(where: { AppleAccount.normalizedIdentifier($0.id) == key }),
+                      authenticatedAccount.dsid == snapshot.dsid,
+                      authenticatedAccount.passwordToken == snapshot.passwordToken else { return }
+                self.pageState = .authenticating("读取测试列表…")
+                let catalog = try await TFAPI.catalog(session: session, log: { _ in })
+                guard !Task.isCancelled, self.accountEpoch == epoch, self.signInRunID == runID,
+                      apple.guid == snapshot.guid,
+                      let current = apple.accounts.first(where: { AppleAccount.normalizedIdentifier($0.id) == key }),
+                      current.dsid == snapshot.dsid, current.passwordToken == snapshot.passwordToken else { return }
+                let persisted = TFSessionStore.save(session: session, context: context, email: expectedEmail)
+                self.persistenceWarning = persisted ? nil : "本次连接可用，但会话未能保存；重启后可能需要重新连接。"
+                self.bridgeReauthenticationRequired.removeValue(forKey: key)
+                self.applyCatalogSuccess(catalog: catalog, session: session, context: context,
+                                         storeAccountDsid: storeAccountDsid, log: { _ in })
+                self.append("已使用 App Store 会话连接 TestFlight，未提交账号密码。")
+            } catch {
+                guard !Task.isCancelled, self.accountEpoch == epoch, self.signInRunID == runID,
+                      apple.guid == snapshot.guid,
+                      let current = apple.accounts.first(where: { AppleAccount.normalizedIdentifier($0.id) == key }),
+                      current.dsid == snapshot.dsid, current.passwordToken == snapshot.passwordToken else { return }
+                self.phase = .idle
+                if TFStoreAccountBridge.requiresReauthentication(error) {
+                    self.bridgeReauthenticationRequired[key] = snapshot.passwordToken
+                    self.pageState = .authFailed("App Store 凭据或设备凭证已失效，或 Apple 要求重新验证。点击重试将使用原有 TestFlight 登录，并可能要求密码或双重认证。", .standard)
+                } else if (error as? TFStoreAccountBridge.Failure) == .accountMismatch {
+                    self.pageState = .authFailed("账号凭据不匹配，已拒绝连接。请在账号页重新选择或登录该账号。", .standard)
+                } else {
+                    self.pageState = .authFailed("暂时无法连接 TestFlight，请检查网络后重试；不会自动重新登录 Apple 账号。", .standard)
+                }
+                self.append("App Store 会话连接未完成；未自动重试或提交密码。")
+            }
+        }
+    }
+
+    private func startReauthentication(storeAccountDsid: String = "") {
         guard phase == .idle else { return }
         let runID = UUID()
         signInRunID = runID
+        restoreRunID = nil
+        isRestoringSilently = false
         restoreTask?.cancel()
         task?.cancel()
         detailTask?.cancel()
@@ -1783,6 +1889,9 @@ final class TFHomeModel: ObservableObject {
     }
 
     func cancelSignIn() {
+        restoreRunID = nil
+        restoreTask?.cancel()
+        isRestoringSilently = false
         signInRunID = nil
         let activeRelay = relay
         let activePhoneRelay = phoneRelay

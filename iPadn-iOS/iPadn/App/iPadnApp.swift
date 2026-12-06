@@ -86,8 +86,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String,
                      completionHandler: @escaping () -> Void) {
         #if canImport(TestFlightKit)
-        if identifier == TFTransfer.backgroundSessionIdentifier {
-            TFTransfer.handleBackgroundEvents(completionHandler: completionHandler)
+        if TFTransfer.handleBackgroundEvents(identifier: identifier, completionHandler: completionHandler) {
             return
         }
         #endif
