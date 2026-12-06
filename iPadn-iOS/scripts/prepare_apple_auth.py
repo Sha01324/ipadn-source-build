@@ -79,7 +79,7 @@ def patch_upstream_builder(source: Path, simulator_arch: str, lzfse: Path) -> Pa
         '            f"-DAPPLE_AUTH_WITH_CLIENT={\'ON\' if args.with_client else \'OFF\'}",\n'
         '            f"-DAPPLE_AUTH_WITH_CURL={\'ON\' if args.with_testflight else \'OFF\'}",\n'
         '            f"-DAPPLE_AUTH_WITH_TESTFLIGHT={\'ON\' if args.with_testflight else \'OFF\'}",\n'
-        '            f"-DFETCHCONTENT_SOURCE_DIR_LZFSE={lzfse}",\n',
+        '            "-DFETCHCONTENT_SOURCE_DIR_LZFSE=" + ' + repr(str(lzfse.resolve())) + ',\n',
         "feature flags")
     text = replace_once(text,
         '        run("xcrun", "libtool", "-static", "-o", combined, *sorted((stage / "lib").glob("libapple_auth*.a")),\n'
@@ -91,6 +91,13 @@ def patch_upstream_builder(source: Path, simulator_arch: str, lzfse: Path) -> Pa
         '        run("xcrun", "libtool", "-static", "-o", combined, *sorted((stage / "lib").glob("*.a")),\n'
         '            *sorted((prefix / "lib").rglob("*.a")), *extra)\n',
         "static archive aggregation")
+    # The upstream probe only linked the core/client's pre-TestFlight frameworks.
+    # force_load now includes curl+libzip objects: mirror their required system links.
+    text = replace_once(text,
+        '                *(["-framework", "CoreFoundation"] if args.with_client else []),\n',
+        '                *(["-framework", "CoreFoundation"] if args.with_client else []),\n'
+        '                *(["-lz", "-framework", "Security", "-framework", "SystemConfiguration"] if args.with_testflight else []),\n',
+        "TestFlight probe system links")
     staged = source / "tools/prepare_apple_auth_build.py"
     staged.write_text(text)
     return staged
