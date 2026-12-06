@@ -2,6 +2,7 @@ import XCTest
 import UIKit
 import ZIPFoundation
 import CryptoKit
+import TestFlightKit
 @testable import iPadn
 
 final class CoreTests: XCTestCase {
