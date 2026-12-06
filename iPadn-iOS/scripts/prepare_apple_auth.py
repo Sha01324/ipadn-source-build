@@ -88,8 +88,21 @@ def patch_upstream_builder(source: Path, simulator_arch: str, lzfse: Path) -> Pa
         '        if args.with_testflight:\n'
         '            extra = [*sorted((folder / "curl-install/lib").rglob("*.a")),\n'
         '                     *sorted((folder / "zip-install/lib").rglob("*.a"))]\n'
+        '        bridge = folder / "tf_archive_bridge.o"\n'
+        '        if args.with_testflight:\n'
+        '            sdk_path = subprocess.check_output(["xcrun", "--sdk", sdk, "--show-sdk-path"], text=True).strip()\n'
+        '            bridge_target = f"{architectures}-apple-ios{deployment}" + ("-simulator" if sdk == "iphonesimulator" else "")\n'
+        '            run("xcrun", "--sdk", sdk, "clang", "-target", bridge_target, "-isysroot", sdk_path,\n'
+        '                "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-I", folder / "zip-install/include",\n'
+        '                "-c", ' + repr(str((HERE / "scripts/tf_archive_bridge.c").resolve())) + ', "-o", bridge)\n'
+        '            extra.append(bridge)\n'
         '        run("xcrun", "libtool", "-static", "-o", combined, *sorted((stage / "lib").glob("*.a")),\n'
-        '            *sorted((prefix / "lib").rglob("*.a")), *extra)\n',
+        '            *sorted((prefix / "lib").rglob("*.a")), *extra)\n'
+        '        if args.with_testflight:\n'
+        '            defined = subprocess.check_output(["xcrun", "nm", "-gU", str(combined)], text=True)\n'
+        '            expected = {"_tf_add_sinf", "_tf_zip_open_read", "_tf_zip_close_read", "_tf_zip_count", "_tf_zip_name", "_tf_zip_read", "_tf_free", "_tf_last_error"}\n'
+        '            missing = expected - {line.split()[-1] for line in defined.splitlines() if line.split()}\n'
+        '            if missing: raise RuntimeError("TFSINF bridge definitions missing: " + str(sorted(missing)))\n',
         "static archive aggregation")
     # The upstream probe only linked the core/client's pre-TestFlight frameworks.
     # force_load now includes curl+libzip objects: mirror their required system links.
@@ -149,8 +162,8 @@ def package_is_prepared(lock: dict) -> bool:
     saved = json.loads(stamp.read_text())
     if saved.get("lock_sha256") != hashlib.sha256(LOCK.read_bytes()).hexdigest():
         raise RuntimeError("AppleAuth stamp lock mismatch; remove generated vendor/AppleAuth before rebuilding")
-    if saved.get("script_sha256") != digest(Path(__file__)):
-        raise RuntimeError("AppleAuth builder changed; remove the generated vendor/AppleAuth before rebuilding")
+    if saved.get("script_sha256") != digest(Path(__file__)) or saved.get("bridge_sha256") != digest(HERE / "scripts/tf_archive_bridge.c"):
+        raise RuntimeError("AppleAuth builder/bridge changed; remove the generated vendor/AppleAuth before rebuilding")
     if not saved.get("files") or "Package.swift" not in saved["files"]:
         raise RuntimeError("AppleAuth stamp has no complete package manifest")
     for rel, expected in saved["files"].items():
@@ -173,7 +186,7 @@ def install_package(package: Path, lock: dict, output: Path, sdk_version: list[s
         for p in sorted(staged.rglob("*")):
             if p.is_file(): files[str(p.relative_to(staged))] = digest(p)
         stamp_data = {"lock_sha256": hashlib.sha256(LOCK.read_bytes()).hexdigest(),
-                      "script_sha256": digest(Path(__file__)), "upstream_commit": lock["upstream"]["commit"],
+                      "script_sha256": digest(Path(__file__)), "bridge_sha256": digest(HERE / "scripts/tf_archive_bridge.c"), "upstream_commit": lock["upstream"]["commit"],
                       "xcodebuild": sdk_version, "outputs": str(output), "files": files}
         (staged / ".prepare-stamp.json").write_text(json.dumps(stamp_data, indent=2) + "\n")
         shutil.move(str(staged), str(target))

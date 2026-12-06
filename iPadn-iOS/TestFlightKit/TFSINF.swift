@@ -1,6 +1,7 @@
 import Foundation
 
-// C shims from the apple_auth archive (same symbols the probe links).
+// iPadn compatibility shims compiled from scripts/tf_archive_bridge.c into
+// each SDK's AppleAuth aggregate archive; these are not upstream AppleAuth APIs.
 @_silgen_name("tf_add_sinf")
 private func tf_add_sinf_c(_ ipa: UnsafePointer<CChar>?,
                            _ entry: UnsafePointer<CChar>?,
