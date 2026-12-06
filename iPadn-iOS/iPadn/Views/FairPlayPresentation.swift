@@ -323,7 +323,7 @@ final class FairPlayPresentation: ObservableObject {
             }
         }
         if let reason = FairPlayEnvironment.decryptionUnavailableReason {
-            return .unavailable(AppText.text(reason))
+            return .unavailable(AppText.text("\(reason)"))
         }
         let meta = localMetadata[url]
         #if canImport(TestFlightKit)
