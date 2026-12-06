@@ -41,18 +41,19 @@ enum TFStoreAccountBridge {
         if let preferredCookies {
             cookies = preferredCookies
         } else {
+            guard !containsLineBreak(snapshot.cookie) else { throw Failure.invalidCredentials }
             for field in snapshot.cookie.split(separator: ";") {
                 let pair = field.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
                 guard pair.count == 2 else { continue }
                 let name = pair[0].trimmingCharacters(in: .whitespacesAndNewlines)
                 let value = pair[1].trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !name.isEmpty, !value.isEmpty, !name.contains("\r"), !value.contains("\r"),
-                      !name.contains("\n"), !value.contains("\n") else { throw Failure.invalidCredentials }
+                guard !name.isEmpty, !value.isEmpty, !containsLineBreak(name),
+                      !containsLineBreak(value) else { throw Failure.invalidCredentials }
                 if let old = cookies[name], old != value { throw Failure.invalidCredentials }
                 cookies[name] = value
             }
         }
-        guard cookies.allSatisfy({ !$0.key.contains("\r") && !$0.key.contains("\n") && !$0.value.contains("\r") && !$0.value.contains("\n") }) else {
+        guard cookies.allSatisfy({ !containsLineBreak($0.key) && !containsLineBreak($0.value) }) else {
             throw Failure.invalidCredentials
         }
         if let reported = cookies["X-Dsid"], reported != snapshot.dsid { throw Failure.accountMismatch }
@@ -79,7 +80,7 @@ enum TFStoreAccountBridge {
             "X-Apple-Rosetta-Available": "0"
         ]
         if let amd = proof["X-Apple-AMD"], !amd.isEmpty { headers["X-Apple-AMD"] = amd }
-        guard headers.values.allSatisfy({ !$0.contains("\r") && !$0.contains("\n") }) else { throw Failure.invalidCredentials }
+        guard headers.values.allSatisfy({ !containsLineBreak($0) }) else { throw Failure.invalidCredentials }
         let body: [String: Any] = [
             "deviceModel": "iPhone17,2", "deviceName": "iPadn", "dsId": numericDSID,
             "deviceVendorId": hardware20.prefix(16).map { String(format: "%02X", $0) }.joined(),
@@ -87,6 +88,11 @@ enum TFStoreAccountBridge {
         ]
         return TFContext(body: try JSONSerialization.data(withJSONObject: body), hardware20: hardware20,
                          storefront: storefront, headers: headers, dsid: snapshot.dsid, storeCookies: cookies)
+    }
+
+    // CRLF is one Swift Character; check scalars so either byte is rejected on every platform.
+    private static func containsLineBreak(_ value: String) -> Bool {
+        value.unicodeScalars.contains { $0.value == 0x0D || $0.value == 0x0A }
     }
 
     /// One handshake, with cancellation checked even if an injected/native dependency ignores it.

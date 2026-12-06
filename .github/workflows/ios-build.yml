@@ -182,14 +182,17 @@ jobs:
               test_targets+=(-only-testing:iPadnUITests)
             fi
           fi
-          xcodebuild test-without-building -project iPadn.xcodeproj -scheme iPadn \
-            -configuration Debug -destination "platform=iOS Simulator,id=$IPADN_TEST_SIMULATOR_ID" \
+          # xcodebuild launches the host; inject via a copied xctestrun, not an
+          # unconsumed SIMCTL_CHILD_* on the xcodebuild parent process.
+          python3 ../tools/tf_cdn_loopback.py run --output-dir build/tf-cdn-loopback \
+            --products build/TestDerivedData/Build/Products -- \
+            xcodebuild test-without-building -xctestrun '{tf-cdn-xctestrun}' \
+            -destination "platform=iOS Simulator,id=$IPADN_TEST_SIMULATOR_ID" \
             -parallel-testing-enabled NO -maximum-concurrent-test-simulator-destinations 1 \
             -test-timeouts-enabled YES -default-test-execution-time-allowance 180 -maximum-test-execution-time-allowance 240 \
-            -destination-timeout 120 -derivedDataPath build/TestDerivedData \
+            -destination-timeout 120 \
             -resultBundlePath build/TestResults.xcresult \
             "${test_targets[@]}" \
-            CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO \
             2>&1 | tee build/tests.log
           xcrun xcresulttool get test-results summary --path build/TestResults.xcresult --format json > build/test-summary.json
           python3 - <<'PY'
@@ -212,6 +215,7 @@ jobs:
             iPadn-iOS/build/ipa-verification.json
             iPadn-iOS/build/TestResults.xcresult
             iPadn-iOS/build/verification.json
+            iPadn-iOS/build/tf-cdn-loopback/
           if-no-files-found: warn
           retention-days: 14
 

@@ -84,8 +84,15 @@ final class TFTransferCookieTests: XCTestCase {
 
     func testActualLoopbackDownloadTasksCookieControlsAndRetries() async throws {
         guard let value = ProcessInfo.processInfo.environment["TF_CDN_LOOPBACK_BASE_URL"],
-              let base = URL(string: value), base.scheme == "http", base.host == "127.0.0.1" else {
-            throw XCTSkip("Start build-feature/tf-cdn-check/run.py; loopback fixture only")
+              let components = URLComponents(string: value),
+              components.scheme == "http", components.host == "127.0.0.1",
+              let port = components.port, (1...65535).contains(port),
+              components.user == nil, components.password == nil,
+              components.query == nil, components.fragment == nil,
+              components.path.isEmpty || components.path == "/",
+              let base = components.url else {
+            XCTFail("TF_CDN_LOOPBACK_BASE_URL must be an explicit http://127.0.0.1:<port> fixture; use tools/tf_cdn_loopback.py")
+            return
         }
         let previousMode = TFNet.mode
         let previousForeground = TFTransfer.preferForegroundSession

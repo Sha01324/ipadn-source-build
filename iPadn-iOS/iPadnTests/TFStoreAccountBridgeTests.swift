@@ -178,6 +178,25 @@ final class TFStoreAccountBridgeTests: XCTestCase {
         value.passwordToken = "fixture\r\ninjected: value"
         XCTAssertThrowsError(try context(snapshot(value)))
         XCTAssertThrowsError(try context(cookies: ["mz_at0-1001": "fixture\r\ninjected"]))
+        for lineBreak in ["\r", "\n", "\r\n", "\n\r"] {
+            var tokenAccount = account()
+            tokenAccount.passwordToken = "fixture" + lineBreak + "injected"
+            XCTAssertThrowsError(try context(snapshot(tokenAccount)))
+            XCTAssertThrowsError(try context(cookies: ["mz_at0-1001": "fixture" + lineBreak + "injected"]))
+            XCTAssertThrowsError(try context(cookies: ["mz_at0-1001": "safe", "ignored" + lineBreak + "name": "value"]))
+            for raw in ["mz_at0-1001=fixture" + lineBreak, lineBreak + "mz_at0-1001=fixture",
+                        "mz_at0-1001=fixture" + lineBreak + "injected"] {
+                XCTAssertThrowsError(try context(snapshot(account(cookie: raw))))
+            }
+            var headers = proof
+            headers["X-Apple-AMD-M"] = "fixture" + lineBreak + "injected"
+            XCTAssertThrowsError(try TFStoreAccountBridge.context(snapshot: snapshot(), expectedEmail: "one@example.invalid",
+                expectedDSID: "1001", proof: headers, hardware20: Data(repeating: 7, count: 20)))
+            headers = proof
+            headers["X-Apple-AMD"] = "fixture" + lineBreak + "injected"
+            XCTAssertThrowsError(try TFStoreAccountBridge.context(snapshot: snapshot(), expectedEmail: "one@example.invalid",
+                expectedDSID: "1001", proof: headers, hardware20: Data(repeating: 7, count: 20)))
+        }
     }
 
     func testBridgeSessionPersistsExactAcceptedCookiesWithoutPassword() throws {
