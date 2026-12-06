@@ -107,7 +107,7 @@ def build_dep(name: str, src: Path, prefix: Path, sdk: str, arch: str, deploy: s
     args = ["cmake", "-S", src, "-B", bld, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
             f"-DCMAKE_OSX_SYSROOT={sdk}", f"-DCMAKE_OSX_ARCHITECTURES={arch}",
             f"-DCMAKE_OSX_DEPLOYMENT_TARGET={deploy}", "-DCMAKE_SYSTEM_NAME=iOS",
-            "-DBUILD_SHARED_LIBS=OFF", "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY",
+            "-DBUILD_SHARED_LIBS=OFF",
             "-DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY", "-DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY",
             f"-DCMAKE_INSTALL_PREFIX={prefix}", *extra]
     run(*args); run("cmake", "--build", bld, "--parallel", "3"); run("cmake", "--install", bld)
