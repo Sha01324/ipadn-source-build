@@ -187,7 +187,7 @@ def prepare(args):
     env = os.environ.copy()
     for sdk in ("iphoneos", "iphonesimulator"):
         arch = "arm64" if sdk == "iphoneos" else simulator_arch
-        deploy = "13.0" if sdk == "iphoneos" else ("14.0" if arch == "arm64" else "13.0")
+        deploy = "16.0"  # Match iPadn/TestFlightKit; avoid unsupported libc++ iOS 13 targets.
         folder = work / sdk
         curl_prefix, zip_prefix = folder / "curl-install", folder / "zip-install"
         common = [f"-DCMAKE_OSX_SYSROOT={sdk}", f"-DCMAKE_OSX_ARCHITECTURES={arch}",
@@ -204,11 +204,13 @@ def prepare(args):
              "-DENABLE_LZMA=OFF", "-DENABLE_ZSTD=OFF", "-DBUILD_TOOLS=OFF", "-DBUILD_REGRESS=OFF",
              "-DBUILD_EXAMPLES=OFF", "-DBUILD_DOC=OFF"])
         env["PKG_CONFIG_PATH"] = str(zip_prefix / "lib/pkgconfig") + os.pathsep + env.get("PKG_CONFIG_PATH", "")
-    run(sys.executable, builder, "--with-client", "--with-testflight", "--output", work, "--simulator-arch", simulator_arch, env=env)
+    run(sys.executable, builder, "--with-client", "--with-testflight", "--deployment-target", "16.0",
+        "--output", work, "--simulator-arch", simulator_arch, env=env)
     package = work / "package/AppleAuth"
     # TFLogin uses upstream loginStoreWithPET directly; do not invent a session import API.
     package_file = package / "Package.swift"
     package_text = package_file.read_text()
+    package_text = replace_once(package_text, '.iOS(.v13)', '.iOS(.v16)', "package deployment alignment")
     package_text = replace_once(package_text,
         '.linkedLibrary("c++"), .linkedFramework("CoreFoundation")',
         '.linkedLibrary("c++"), .linkedLibrary("z"), .linkedFramework("CoreFoundation"), '

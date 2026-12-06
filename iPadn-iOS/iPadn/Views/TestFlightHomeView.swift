@@ -1332,6 +1332,7 @@ final class TFHomeModel: ObservableObject {
         restoreTask?.cancel()
         restoreTask = nil
         isRestoringSilently = false
+        isRefreshingCatalog = false
         detailTask?.cancel()
         hydrateTask?.cancel()
 
@@ -1404,6 +1405,7 @@ final class TFHomeModel: ObservableObject {
         restoreTask?.cancel()
         restoreTask = nil
         isRestoringSilently = false
+        isRefreshingCatalog = false
         detailTask?.cancel()
         hydrateTask?.cancel()
         session = nil
@@ -1835,7 +1837,7 @@ final class TFHomeModel: ObservableObject {
         guard let session, phase == .idle, !isRefreshingCatalog else { return }
         let epoch = accountEpoch
         isRefreshingCatalog = true
-        defer { isRefreshingCatalog = false }
+        defer { if accountEpoch == epoch { isRefreshingCatalog = false } }
         let append: @Sendable (String) -> Void = { line in
             TFLog.append(line)
             Task { @MainActor in
@@ -1886,6 +1888,7 @@ final class TFHomeModel: ObservableObject {
     }
 
     func ensureDetailLoaded(for app: TFBetaApp) async {
+        let epoch = accountEpoch
         if details[app.id] == nil, let cached = TFSessionStore.loadDetail(appID: app.id) {
             details[app.id] = cached
             if let colors = cached.iconAsset?.colors { iconColors[app.id] = colors }
@@ -1897,7 +1900,9 @@ final class TFHomeModel: ObservableObject {
         let isPhone = UIDevice.current.userInterfaceIdiom == .phone
         let append: @Sendable (String) -> Void = { line in
             TFLog.append(line)
-            Task { @MainActor in self.push(line) }
+            Task { @MainActor in
+                if self.accountEpoch == epoch { self.push(line) }
+            }
         }
         if let fresh = await TFAPI.appDetailV3(
             appID: app.id,
@@ -1907,8 +1912,10 @@ final class TFHomeModel: ObservableObject {
             session: session,
             log: append
         ) {
+            guard !Task.isCancelled, accountEpoch == epoch else { return }
             TFSessionStore.saveDetail(fresh)
             let file = await TFIcon.cache(appID: app.id, asset: fresh.iconAsset, force: false, log: append)
+            guard !Task.isCancelled, accountEpoch == epoch else { return }
             details[app.id] = fresh
             if let colors = fresh.iconAsset?.colors { iconColors[app.id] = colors }
             if let file {
