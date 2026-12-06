@@ -3422,13 +3422,20 @@ final class CoreTests: XCTestCase {
     }
 
     func testTFPhoneRelayReturnsSelectedPhoneID() async throws {
-        let relay = TFLogin.PhoneRelay()
+        let ready = expectation(description: "PhoneRelay requested a phone selection")
+        let relay = TFLogin.PhoneRelay { _ in ready.fulfill() }
         let phones = [
             TFLogin.TrustedPhone(id: 1, displayNumber: "+86 ••••••••11"),
             TFLogin.TrustedPhone(id: 2, displayNumber: "+86 ••••••••22"),
         ]
         let task = Task { try await relay.request(phones) }
-        try await Task.sleep(nanoseconds: 30_000_000)
+        // Bound completion as well as readiness; cancellation resumes the relay.
+        let timeout = Task {
+            try await Task.sleep(nanoseconds: 5_000_000_000)
+            await relay.cancel()
+        }
+        defer { timeout.cancel(); task.cancel() }
+        await fulfillment(of: [ready], timeout: 5)
         await relay.select(2)
         let selected = try await task.value
         XCTAssertEqual(selected, 2)
