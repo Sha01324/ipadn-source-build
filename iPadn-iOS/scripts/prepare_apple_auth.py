@@ -246,6 +246,10 @@ def prepare(args):
     package_text = package_file.read_text()
     package_text = replace_once(package_text, '.iOS(.v13)', '.iOS(.v16)', "package deployment alignment")
     package_text = replace_once(package_text,
+        '.library(name: "AppleAuth", targets: ["AppleAuth"])',
+        '.library(name: "AppleAuth", type: .static, targets: ["AppleAuth"])',
+        "static product preserves downstream bridge symbol resolution")
+    package_text = replace_once(package_text,
         '.linkedLibrary("c++"), .linkedFramework("CoreFoundation")',
         '.linkedLibrary("c++"), .linkedLibrary("z"), .linkedFramework("CoreFoundation"), '
         '.linkedFramework("Security"), .linkedFramework("SystemConfiguration")',
