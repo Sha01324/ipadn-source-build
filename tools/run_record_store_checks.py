@@ -8,8 +8,16 @@ import subprocess
 from pathlib import Path
 
 root=Path(__file__).resolve().parents[1]
-folder=root/'artifacts/uiux/store-checks'
+folder=Path(os.environ.get('IPADN_RECORD_CHECK_OUT', str(root/'artifacts/uiux/store-checks')))
 folder.mkdir(parents=True,exist_ok=True)
+# Compile the exact production path validator without pulling unrelated ZIP/UI dependencies
+# into this Foundation-only store check. Fail closed if its source boundary changes.
+package=(root/'iPadn-iOS/iPadn/Services/PackageService.swift').read_text(encoding='utf-8')
+start=package.index('    static func isSafeArchivePath(_ path: String) -> Bool {')
+end=package.index('\n    static func safeName(', start)
+validator=package[start:end]
+assert validator.count('{') == validator.count('}'), 'Path validator extraction boundary changed'
+(folder/'PackagePath.swift').write_text('import Foundation\nenum PackageService {\n'+validator+'\n}\n',encoding='utf-8')
 source=(root/'iPadn-iOS/iPadn/Services/FairPlay/DecryptRecordStore.swift').read_text(encoding='utf-8')
 (folder/'Store.swift').write_text(source.replace('import Combine',''),encoding='utf-8')
 (folder/'Shims.swift').write_text('''import Foundation
@@ -46,6 +54,24 @@ func waitUntil(timeout: TimeInterval = 3.0, _ condition: () -> Bool) -> Bool {
         try Data("original-fixture".utf8).write(to: source)
         let store = DecryptRecordStore()
         store.load()
+        let nested = directory.appendingPathComponent("TestFlight/fixture/source.ipa")
+        try FileManager.default.createDirectory(at: nested.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("nested-source".utf8).write(to: nested)
+        var precise = DecryptRecord(sourcePath: "TestFlight/fixture/source.ipa", sourceName: "source.ipa", sourceBytes: 13, appName: "Fixture")
+        precondition(store.sourceURL(for: precise) == nested.resolvingSymlinksInPath())
+        for unsafe in ["../original.ipa", "/original.ipa", "TestFlight//source.ipa", "TestFlight/./source.ipa", "TestFlight/../original.ipa", "TestFlight\\\\source.ipa"] {
+            precise.sourcePath = unsafe
+            precondition(store.sourceURL(for: precise) == nil, "Unsafe exact source must not resolve: " + unsafe)
+        }
+        precise.sourcePath = "TestFlight/missing.ipa"
+        precondition(store.sourceURL(for: precise) == nil)
+        let outside = directory.deletingLastPathComponent().appendingPathComponent("outside-" + UUID().uuidString + ".ipa")
+        defer { try? FileManager.default.removeItem(at: outside) }
+        try Data("outside".utf8).write(to: outside)
+        try FileManager.default.createSymbolicLink(at: directory.appendingPathComponent("escape.ipa"), withDestinationURL: outside)
+        precise.sourcePath = "escape.ipa"
+        precondition(store.sourceURL(for: precise) == nil, "Symlink outside store root must not resolve")
+        print("PASS: 9 exact-source lookup and traversal/symlink boundary checks")
         let record = DecryptRecord(sourceName: "original.ipa", sourceBytes: 16, appName: "Fixture", state: .running)
         store.upsert(record)
         let file = directory.appendingPathComponent("fairplay-records.json")
@@ -82,7 +108,7 @@ def wsl(path):
     if path.drive:
         return '/mnt/'+path.drive[0].lower()+path.as_posix().split(':',1)[1]
     return path.as_posix()
-files=[root/'iPadn-iOS/iPadn/Services/FairPlay/DecryptRecord.swift',folder/'Shims.swift',folder/'Store.swift',folder/'Main.swift']
+files=[root/'iPadn-iOS/iPadn/Services/FairPlay/DecryptRecord.swift',folder/'Shims.swift',folder/'PackagePath.swift',folder/'Store.swift',folder/'Main.swift']
 command='swiftc '+' '.join("'"+wsl(p)+"'" for p in files)+' -o /tmp/ipadn-record-check && /tmp/ipadn-record-check'
 runner = ['wsl','-d','Ubuntu','--','bash','-lc',command] if os.name == 'nt' else ['bash','-lc',command]
 subprocess.run(runner,check=True)
