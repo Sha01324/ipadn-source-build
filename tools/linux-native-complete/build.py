@@ -52,7 +52,7 @@ set(CMAKE_CXX_ARCHIVE_FINISH "<CMAKE_RANLIB> <TARGET>")
 set(CMAKE_EXE_LINKER_FLAGS_INIT "-fuse-ld=lld")
 set(CMAKE_SHARED_LINKER_FLAGS_INIT "-fuse-ld=lld")
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
-set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+set(CMAKE_TRY_COMPILE_TARGET_TYPE EXECUTABLE)
 set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
 set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY BOTH)
 set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE BOTH)
@@ -101,6 +101,16 @@ if kind=='appleauth':
 else:
  uc=W/'unicorn'; ip=W/'ipatool'; clone('https://github.com/Naville/unicorn.git','53471ef9cf480fab094bf13db3e5d2f9e2c30dc5',uc);clone('https://github.com/majd/ipatool.git','4484b55d366e177ae6c89758c61588712c572fad',ip)
  run('patch','-d',ip,'-p1','-i',SRC/'scripts/ipatool-guest-timeout.patch')
+ # Upstream's two manual compiler probes omit CMake's cross target; fix those exact probes.
+ cf=uc/'CMakeLists.txt'; original=cf.read_text(); text=original
+ old='execute_process(COMMAND ${CMAKE_C_COMPILER} -dM -E -'
+ assert text.count(old)==1; text=text.replace(old,'execute_process(COMMAND ${CMAKE_C_COMPILER} --target=${CMAKE_C_COMPILER_TARGET} -dM -E -')
+ old='set(EXTRA_CFLAGS "${EXTRA_CFLAGS}-fPIC")'
+ assert text.count(old)==1; text=text.replace(old,'set(EXTRA_CFLAGS "${EXTRA_CFLAGS}-fPIC --target=${CMAKE_C_COMPILER_TARGET}")')
+ old='        --cc=${CMAKE_C_COMPILER}\n'
+ assert text.count(old)==1; text=text.replace(old,old+'        --extra-ldflags=-fuse-ld=lld\n')
+ cf.write_text(text); (OUT/'unicorn-CMakeLists-original.txt').write_text(original);(OUT/'unicorn-CMakeLists-patched.txt').write_text(text)
+ os.environ['ARCHFLAGS']='-arch arm64'
  b=cmake('unicorn',uc,['-DUNICORN_ARCH=x86','-DUNICORN_INTERPRETER=ON','-DUNICORN_BUILD_TESTS=OFF','-DUNICORN_INSTALL=OFF',f'-Dlib_tool={shutil.which("llvm-libtool-darwin")}'],False)
  assert 'UNICORN_INTERPRETER:BOOL=ON' in (b/'CMakeCache.txt').read_text();shutil.copyfile(b/'libunicorn.a',OUT/'libunicorn.a')
  tool=ip/'tools/ipadn-macpkg';tool.mkdir(parents=True);shutil.copyfile(SRC/'MacPKGBridge/bridge.go',tool/'bridge.go')
