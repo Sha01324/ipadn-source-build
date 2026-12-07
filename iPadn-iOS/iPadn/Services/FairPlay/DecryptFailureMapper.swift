@@ -47,7 +47,7 @@ enum DecryptFailureMapper {
         case .noExecMemory(let detail):
             return DecryptFailure(kind: .appGroupUnavailable,
                                   title: AppText.text("解密不可用：当前签名不允许可写可执行内存"),
-                                  reason: AppText.text(detail),
+                                  reason: AppText.text("\(detail)"),
                                   advice: AppText.text("用带 dynamic-codesigning 或无沙盒权限的签名重装 iPadn 后再试；普通免费账号签名无法解密。"),
                                   details: details,
                                   errno: errno)
