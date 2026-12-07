@@ -1814,8 +1814,6 @@ private struct DownloadedIPADecryptView: View {
                 if let reason { Text(verbatim: reason).font(.subheadline).foregroundStyle(.secondary) }
             } header: {
                 Text("砸壳 / 解密")
-            } footer: {
-                Text("仅处理你拥有或获授权的 IPA。需兼容 iOS 真机、有效 App Group 签名、包内匹配的 SC_Info/SINF 及系统 FairPlay 授权；不需要配对文件，也不会自动登录账号。原始文件保持不变，产物另存为新 IPA。")
             }
             if let latest {
                 Section("最近处理") {

@@ -23,11 +23,6 @@ private let coreLogTrampoline: @convention(c) (UnsafeMutableRawPointer?, UnsafeP
 }
 
 /// On-device FairPlay (App Store DRM) decryption of an IPA.
-///
-/// stage in an App Group container (fairplayd refuses data containers) →
-/// unpack → place SC_Info beside every encrypted Mach-O → per slice
-/// mmap(PROT_READ) + mremap_encrypted(cryptid 2) → check pages, entropy and
-/// ARM64 landmarks → patch cryptid to 0 → repack → verify the packed IPA.
 enum FairPlayDecryptor {
 
     struct Outcome: Sendable {
@@ -48,6 +43,7 @@ enum FairPlayDecryptor {
 
     enum Failure: LocalizedError {
         case noStagingRoot
+        case noExecMemory(String)
         case badArchive(String)
         case noPayload
         case alreadyPlain
@@ -60,7 +56,9 @@ enum FairPlayDecryptor {
         var errorDescription: String? {
             switch self {
             case .noStagingRoot:
-                return "没有可用的暂存目录：签名缺少 App Group 权限（fairplayd 只接受 App Group 容器）"
+                return "没有可写的暂存目录：App Group 与本地目录都不可用"
+            case .noExecMemory(let detail):
+                return "内核拒绝解密：\(detail)"
             case .badArchive(let detail):
                 return "安装包解压失败：\(detail)"
             case .noPayload:
@@ -106,7 +104,9 @@ enum FairPlayDecryptor {
         guard !busy else { return }
 
         let manager = FileManager.default
-        let candidates = [FairPlayEnvironment.groupContainer(), FairPlayEnvironment.bundleStaging()].compactMap { $0 }
+        let candidates = [FairPlayEnvironment.groupContainer(),
+                          FairPlayEnvironment.documentsStaging,
+                          FairPlayEnvironment.bundleStaging()].compactMap { $0 }
         for root in candidates {
             guard let items = try? manager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { continue }
             for item in items where item.lastPathComponent.hasPrefix("fpwork-") {
@@ -115,11 +115,20 @@ enum FairPlayDecryptor {
         }
     }
 
-    /// Staging root: App Group container first, bundle only when explicitly allowed.
     static func stagingRoot(allowBundle: Bool) -> URL? {
         if let group = FairPlayEnvironment.groupContainer() { return group }
+        if let local = FairPlayEnvironment.documentsStaging { return local }
         if allowBundle { return FairPlayEnvironment.bundleStaging() }
         return nil
+    }
+
+    static func stagingDescription() -> String {
+        if let group = FairPlayEnvironment.groupContainer() {
+            let name = SigningCapability.resolved?.identifier ?? "unverified-shared-container"
+            return "\(group.path)  [app-group:\(name)]"
+        }
+        if let local = FairPlayEnvironment.documentsStaging { return "\(local.path)  [documents] " }
+        return "none"
     }
 
     /// Decrypts `ipaURL` and writes `<name>-decrypted.ipa` into Documents/Decrypted.
@@ -147,6 +156,11 @@ enum FairPlayDecryptor {
         let work = root.appendingPathComponent("fpwork-\(UUID().uuidString)", isDirectory: true)
         defer { try? manager.removeItem(at: work) }
         try manager.createDirectory(at: work, withIntermediateDirectories: true)
+        log(FairPlayLine(kind: .info, text: "staging: \(stagingDescription())"))
+        if let reason = FairPlayEnvironment.execMemoryReason {
+            log(FairPlayLine(kind: .fail, text: reason))
+            throw Failure.noExecMemory(reason)
+        }
 
         let sourceSize = (try? manager.attributesOfItem(atPath: ipaURL.path)[.size] as? Int64) ?? 0
         let maxArchiveExpandedBytes: Int64 = 16 * 1024 * 1024 * 1024
@@ -191,7 +205,7 @@ enum FairPlayDecryptor {
             }
         }
 
-        // 1. unpack into the App Group container
+        // 1. unpack
         report(FairPlayProgress(phase: "解包安装包", fraction: 0, detail: ipaURL.lastPathComponent))
         log(FairPlayLine(kind: .phase, text: "UNPACK \(ipaURL.lastPathComponent) (\(sourceSize) B)"))
         do {

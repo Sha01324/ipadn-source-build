@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- 可选：用 ldid 自签时授予砸壳所需的 RWX 与共享容器能力；普通开发者证书不要使用。 -->
+<plist version="1.0">
+<dict>
+	<key>application-identifier</key>
+	<string>app.local.iPadn</string>
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.app.local.iPadn</string>
+	</array>
+	<key>dynamic-codesigning</key>
+	<true/>
+	<key>get-task-allow</key>
+	<true/>
+	<key>platform-application</key>
+	<true/>
+	<key>com.apple.private.security.no-sandbox</key>
+	<true/>
+</dict>
+</plist>

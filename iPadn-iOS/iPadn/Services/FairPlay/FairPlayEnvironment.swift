@@ -20,12 +20,6 @@ struct FairPlayLine: Sendable {
 }
 
 /// Where a FairPlay decryption can be staged.
-///
-/// fairplayd refuses paths inside an app's data container (Documents / Library /
-/// tmp) with EPERM/EINVAL, but it does read the shared App Group container, so
-/// the staging root has to be a group container. The bundle itself would also be
-/// readable, but writing into it breaks the code-signature seal, so it is only
-/// used when a run explicitly opts in.
 enum FairPlayEnvironment {
 
     /// App Group identifiers this build may use: an explicit Info.plist value,
@@ -35,11 +29,20 @@ enum FairPlayEnvironment {
     /// parse, the writability probe and the process cache all live there.
     static var groupCandidates: [String] { SigningCapability.groups() }
 
-    /// The shared container this build may stage in, or nil when the signing grants none.
-    /// Deliberately no fallback: FairPlay only reads that container, so pretending otherwise
-    /// would turn "no capability" into an obscure EPERM later.
     static func groupContainer() -> URL? {
-        SigningCapability.resolved?.url
+        if let resolved = SigningCapability.resolved { return resolved.url }
+        return SigningCapability.fallbackContainer?.url
+    }
+
+    static var groupIsUnverified: Bool {
+        SigningCapability.resolved == nil && SigningCapability.fallbackContainer != nil
+    }
+
+    static var hasDecryptEntitlement: Bool { SigningCapability.execMemoryAvailable }
+
+    static var execMemoryReason: String? {
+        hasDecryptEntitlement ? nil
+            : "当前签名不允许可写可执行内存（RWX 映射失败），内核不会解密页面。请用带 dynamic-codesigning / 无沙盒权限的签名重装 iPadn（TrollStore 或越狱环境）后再试。"
     }
 
     static func groupIdentifier(for url: URL) -> String? {
@@ -53,15 +56,23 @@ enum FairPlayEnvironment {
         Bundle.main.bundleURL.appendingPathComponent("fpstage", isDirectory: true)
     }
 
-    /// A local capability check, not proof that fairplayd will accept an IPA license.
+    static var documentsStaging: URL? {
+        let url = documentsDirectory.appendingPathComponent(".fpstage", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            return isWritable(url) ? url : nil
+        } catch {
+            return nil
+        }
+    }
+
     static var decryptionUnavailableReason: String? {
         #if targetEnvironment(simulator)
         return "模拟器不支持设备 FairPlay 解密，请使用兼容的 iOS 真机。"
         #elseif os(iOS) && arch(arm64)
-        guard let group = groupContainer(), isWritable(group) else {
-            return "当前签名没有可写的 App Group 容器，无法进行 FairPlay 解密。"
-        }
-        return nil
+        if let group = groupContainer(), isWritable(group) { return nil }
+        if documentsStaging != nil { return nil }
+        return "没有可写的暂存目录（App Group 与本地目录均不可写），无法进行 FairPlay 解密。"
         #else
         return "当前设备或架构不支持 iOS FairPlay 解密。"
         #endif
@@ -117,12 +128,18 @@ enum FairPlayEnvironment {
         lines.append(FairPlayLine(kind: .info,
             text: "mremap_encrypted: \(mremapSymbolResolved ? "dyld symbol" : "raw syscall 489")"))
         if let group = groupContainer() {
-            lines.append(FairPlayLine(kind: .ok,
-                text: "App Group \(groupIdentifier(for: group) ?? "?") at \(group.path)"))
+            lines.append(FairPlayLine(kind: groupIsUnverified ? .warn : .ok,
+                text: "App Group \(SigningCapability.resolved?.identifier ?? "unverified") at \(group.path)"))
             lines.append(FairPlayLine(kind: .info, text: "group writable: \(isWritable(group) ? "yes" : "no")"))
         } else {
-            lines.append(FairPlayLine(kind: .fail,
-                text: "没有可用的 App Group 容器：当前签名未授予共享容器能力"))
+            lines.append(FairPlayLine(kind: .warn,
+                text: "没有可用的 App Group 容器，将退回 Documents 暂存"))
+        }
+        lines.append(FairPlayLine(kind: hasDecryptEntitlement ? .ok : .warn,
+            text: "dynamic-codesigning: \(hasDecryptEntitlement ? "granted" : "not granted")"))
+        if !SigningCapability.liveGroups.isEmpty {
+            lines.append(FairPlayLine(kind: .info,
+                text: "签名内 App Group: \(SigningCapability.liveGroups.joined(separator: ","))"))
         }
         lines.append(FairPlayLine(kind: .info, text: "data container: \(NSHomeDirectory())"))
         lines.append(FairPlayLine(kind: .info,

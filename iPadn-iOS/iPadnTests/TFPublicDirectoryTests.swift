@@ -90,6 +90,90 @@ final class TFPublicDirectoryTests: XCTestCase {
         XCTAssertEqual(rows[0].summary, "Visible ★")
     }
 
+    func testIconTimeAndEmojiCategoriesAreVisibleWithoutOpeningWeb() throws {
+        let input = """
+        <a href="https://departures.to/apps/123">
+          <img src="https://img.departures.to/appicons/abc.png">
+          <h3>Plex<span>· 1h ago</span><span hidden>wrong time</span></h3>
+          <span class="inline-flex bg-base-200"><span>🍿</span> Entertainment</span>
+          <span class="inline-flex bg-base-200"><span>🎳</span> Games</span>
+          <span hidden class="inline-flex bg-base-200">Wrong category</span>
+          <p hidden>Wrong description</p>
+        </a>
+        """
+        let entry = try XCTUnwrap(TFPublicDirectory.parse(page(input)).first)
+        XCTAssertEqual(entry.name, "Plex")
+        XCTAssertEqual(entry.iconURL?.absoluteString, "https://img.departures.to/appicons/abc.png")
+        XCTAssertEqual(entry.relativeTime, "1h ago")
+        XCTAssertEqual(entry.categories, ["🍿 Entertainment", "🎳 Games"])
+        XCTAssertNil(entry.summary)
+    }
+
+    func testUntrustedIconURLsAreDiscardedAndMissingMetadataStaysOptional() throws {
+        let sources = [
+            "https://evil.example/appicons/a.png", "http://img.departures.to/appicons/a.png",
+            "https://img.departures.to.evil.example/appicons/a.png", "https://img.departures.to/other/a.png",
+            "https://img.departures.to@evil.example/appicons/a.png", "data:image/png;base64,AAAA",
+            "//img.departures.to/appicons/a.png", "https://img.departures.to:444/appicons/a.png",
+            "https://user@img.departures.to/appicons/a.png", "https://img.departures.to/appicons/%2e%2e/private"
+        ]
+        for source in sources {
+            let input = "<a href='https://departures.to/apps/123'><img src='\(source)'><h3>Fallback</h3></a>"
+            let entry = try XCTUnwrap(TFPublicDirectory.parse(page(input)).first)
+            XCTAssertNil(entry.iconURL, source)
+            XCTAssertNil(entry.relativeTime)
+            XCTAssertNil(entry.summary)
+            XCTAssertEqual(entry.categories, [])
+        }
+    }
+
+    func testHiddenAndNestedLivewireMetadataCannotLeakIntoCard() throws {
+        let input = """
+        <a href="https://departures.to/apps/123">
+          <div hidden><img src="https://img.departures.to/appicons/hidden.png"></div>
+          <div wire:snapshot="other"><img src="https://img.departures.to/appicons/nested.png">
+            <span class="inline-flex bg-base-200">Wrong category</span></div>
+          <h3>Visible<span style="display:none">· hidden</span><span>· 5m ago</span></h3>
+          <img src="https://evil.example/appicons/a.png"><p>Good <i hidden>wrong</i> description</p>
+          <span class="inline-flex bg-base-200"><span>🍿</span> Entertainment<i hidden>wrong</i></span>
+        </a>
+        """
+        let entry = try XCTUnwrap(TFPublicDirectory.parse(page(input)).first)
+        XCTAssertNil(entry.iconURL)
+        XCTAssertEqual(entry.relativeTime, "5m ago")
+        XCTAssertEqual(entry.categories, ["🍿 Entertainment"])
+        XCTAssertEqual(entry.summary, "Good description")
+    }
+
+    func testMissingExpectedIDThrowsDirectoryErrorInsteadOfEmptyResult() {
+        let input = "<a><h3>Missing id</h3></a>"
+        do {
+            _ = try TFPublicDirectory.parse(page(input))
+            XCTFail("Missing expected card id must fail closed")
+        } catch TFPublicDirectory.DirectoryError.invalidResponse {
+            // Expected parser failure, not a successful empty directory.
+        } catch {
+            XCTFail("Expected DirectoryError.invalidResponse, got \(error)")
+        }
+    }
+
+    func testDetailDescriptionExcludesRelatedHiddenAndLivewireContent() throws {
+        let input = """
+        <main>
+          <p hidden class="whitespace-pre-wrap">Hidden</p>
+          <div wire:snapshot="other"><p class="whitespace-pre-wrap">Nested</p></div>
+          <a href="/apps/456"><p class="whitespace-pre-wrap">Related</p></a>
+          <p class="whitespace-pre-wrap text-base-content">Visible &amp; useful <i hidden>wrong</i> description.</p>
+        </main>
+        """
+        XCTAssertEqual(try TFPublicDirectory.parseDescription(Data(input.utf8)), "Visible & useful description.")
+        XCTAssertNil(try TFPublicDirectory.parseDescription(Data("<main><p>Status</p></main>".utf8)))
+        XCTAssertThrowsError(try TFPublicDirectory.parseDescription(Data("<h1>Error</h1>".utf8)))
+        XCTAssertThrowsError(try TFPublicDirectory.parseDescription(Data(repeating: 65, count: TFPublicDirectory.maximumBytes + 1)))
+        let long = "<main><p class='whitespace-pre-wrap'>\(String(repeating: "x", count: 13000))</p></main>"
+        XCTAssertEqual(try TFPublicDirectory.parseDescription(Data(long.utf8))?.count, 12000)
+    }
+
     func testNativeSummaryAndItemCountAreBounded() throws {
         let summary = String(repeating: "x", count: 1000)
         let input = (1...150).map { id in
@@ -97,6 +181,6 @@ final class TFPublicDirectoryTests: XCTestCase {
         }.joined()
         let entries = try TFPublicDirectory.parse(page(input, keys: Array(1...150)))
         XCTAssertEqual(entries.count, 100)
-        XCTAssertEqual(entries[0].summary.count, 240)
+        XCTAssertEqual(entries[0].summary?.count, 240)
     }
 }

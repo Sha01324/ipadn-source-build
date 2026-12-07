@@ -38,9 +38,17 @@ enum DecryptFailureMapper {
 
         case .noStagingRoot:
             return DecryptFailure(kind: .appGroupUnavailable,
-                                  title: AppText.text("解密不可用：签名缺少 App Group"),
-                                  reason: AppText.text("系统 FairPlay 只读取共享容器里的安装包，当前签名没有可用的共享容器。"),
-                                  advice: AppText.text("请用包含 App Group 权限的签名重新安装 iPadn 后再试；免费账号或 AltStore 重签无法提供这项能力。"),
+                                  title: AppText.text("解密不可用：没有可写暂存目录"),
+                                  reason: AppText.text("FairPlay 只读取共享容器或可写目录里的安装包，当前 App Group 与本地目录都不可写。"),
+                                  advice: AppText.text("检查存储空间与沙盒权限后重试；越狱环境可用 TrollStore 安装以获得共享容器。"),
+                                  details: details,
+                                  errno: errno)
+
+        case .noExecMemory(let detail):
+            return DecryptFailure(kind: .appGroupUnavailable,
+                                  title: AppText.text("解密不可用：当前签名不允许可写可执行内存"),
+                                  reason: AppText.text(detail),
+                                  advice: AppText.text("用带 dynamic-codesigning 或无沙盒权限的签名重装 iPadn 后再试；普通免费账号签名无法解密。"),
                                   details: details,
                                   errno: errno)
 

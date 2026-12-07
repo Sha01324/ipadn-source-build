@@ -709,47 +709,55 @@ struct TestFlightHomeView: View {
     private func appRow(_ app: TFBetaApp, availability: TFAppAvailability) -> some View {
         let state = model.rowState(app)
         let isInstalling = model.installingAppIDs.contains(app.id)
+        let detail = model.details[app.id]
+        // Rank the unfiltered catalog so searching does not start more screenshot strips.
+        let showsScreenshots = availability == .testing && model.apps.lazy
+            .filter { (model.details[$0.id]?.availability ?? .testing) == .testing }
+            .prefix(3).contains { $0.id == app.id }
+        let country = apple.active.flatMap { StoreService.country(forStorefront: $0.storeFront) } ?? "us"
         return NavigationLink {
             TestFlightDetailView(app: app, model: model)
         } label: {
-            HStack(spacing: 14) {
+            TestFlightAppCard(
+                name: detail?.name ?? app.name,
+                developer: detail?.developerName ?? app.developerName ?? "TestFlight",
+                bundleID: (detail?.bundleID).flatMap { $0.isEmpty ? nil : $0 } ?? app.bundleID,
+                country: country,
+                showsScreenshots: showsScreenshots
+            ) {
                 TFAppIconView(
                     fileURL: model.iconFiles[app.id],
-                    colors: model.iconColors[app.id] ?? model.details[app.id]?.iconAsset?.colors,
-                    appName: model.details[app.id]?.name ?? app.name,
+                    colors: model.iconColors[app.id] ?? detail?.iconAsset?.colors,
+                    appName: detail?.name ?? app.name,
                     size: 60,
                     revision: model.iconRevisions[app.id] ?? 0
                 )
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(verbatim: model.details[app.id]?.name ?? app.name)
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(.primary)
+            } status: {
+                if availability == .previouslyTested {
+                    Text("已移除 Build")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
-
-                    if availability == .previouslyTested {
-                        Text("已移除 Build")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    } else if availability == .incompatible {
-                        Text(verbatim: Self.officialSubtitle(app: app, detail: model.details[app.id]))
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    } else {
-                        rowSubtitleView(app: app, state: state, isInstalling: isInstalling)
-                    }
+                } else if availability == .incompatible {
+                    Text(verbatim: Self.officialSubtitle(app: app, detail: detail))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                } else {
+                    rowSubtitleView(app: app, state: state, isInstalling: isInstalling)
                 }
-
-                Spacer(minLength: 8)
-
+            } accessory: {
                 if availability == .testing {
                     rowAccessory(app: app, state: state, isInstalling: isInstalling)
                 }
             }
-            .padding(.vertical, 4)
         }
+        .listRowSeparator(.hidden)
+        .listRowBackground(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(Color(.secondarySystemGroupedBackground))
+                .padding(.vertical, 4)
+        )
     }
 
     @ViewBuilder
