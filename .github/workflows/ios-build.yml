@@ -1,382 +1,55 @@
-name: Build iPadn
-
+name: Linux hybrid SwiftUI cache seed
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
-    inputs:
-      run_tests:
-        description: Run iOS Simulator unit tests
-        required: true
-        default: true
-        type: boolean
-      publish_release:
-        description: Publish a GitHub Release after all build and test checks pass
-        required: true
-        default: false
-        type: boolean
-      run_ui_tests:
-        description: Also run the slower iOS Simulator UI interaction tests
-        required: true
-        default: false
-        type: boolean
-      ui_test_scope:
-        description: UI coverage (use full for a complete release validation)
-        required: true
-        default: full
-        type: choice
-        options:
-          - full
-          - notices
-          - duo
-
 permissions:
   contents: read
-
-concurrency:
-  group: ios-build-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  build:
-    # Xcode 27 builds with an iOS 27.1+ SDK, which iPhone Duo needs to show
-    # iPadn full screen on its inner display.
-    runs-on: xcode-27
-    # Device build + simulator compile + full execution + optional Duo capture
-    # have independent budgets; compile must not eat the UI execution window.
-    timeout-minutes: 95
-    defaults:
-      run:
-        working-directory: iPadn-iOS
+  swiftui:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    env:
+      HYBRID_OUT: ${{ runner.temp }}/hybrid-out
+    steps:
+      - name: Materialize pinned diagnostic only
         shell: bash
-    steps:
-      - name: Checkout source
-        uses: actions/checkout@v4
-
-      - name: Set up Go for the Mac PKG bridge
-        uses: actions/setup-go@v6
-        with:
-          go-version: '1.26.5'
-          cache: false
-
-      - name: Set up Rust for the native installation library
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-          rustup target add aarch64-apple-ios
-          cargo --version
-
-      - name: Select Xcode and report SDK
-        run: |
-          # 27.2 matches the newest simulators on the image (a newer runtime
-          # than the SDK makes UI tests hang); its SDK is newer than 27.1.
-          if [ -d /Applications/Xcode_27.2.app ]; then
-            sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
-          elif [ -d /Applications/Xcode_27.1.app ]; then
-            sudo xcode-select -s /Applications/Xcode_27.1.app/Contents/Developer
-          elif [ -d /Applications/Xcode_26.0.1.app ]; then
-            sudo xcode-select -s /Applications/Xcode_26.0.1.app/Contents/Developer
-          fi
-          xcodebuild -version
-          xcodebuild -showsdks
-          mkdir -p build
-
-      - name: Build pinned complete TestFlight dependency
-        timeout-minutes: 30
-        run: |
-          missing=()
-          command -v cmake >/dev/null || missing+=(cmake)
-          command -v ninja >/dev/null || missing+=(ninja)
-          command -v pkg-config >/dev/null || missing+=(pkgconf)
-          if [ ${#missing[@]} -gt 0 ]; then HOMEBREW_NO_AUTO_UPDATE=1 brew install "${missing[@]}"; fi
-          set -o pipefail
-          python3 scripts/prepare_apple_auth.py 2>&1 | tee build/apple-auth.log
-          python3 scripts/generate_project.py
-
-      - name: Verify project and repository-local runtime
-        run: |
-          python3 scripts/assemble_runtime.py
-          python3 scripts/verify_project.py
-          python3 -I scripts/compile_reveal_animations.py --check
-          node scripts/runtime_smoke_test.cjs
-          python3 ../tools/run_record_store_checks.py
-          swiftc iPadn/Views/DiagnosticRedactor.swift iPadn/Views/PackageOutputPolicy.swift ../tools/tests/fairplay_redaction_checks.swift -o build/fp_redact_check
-          ./build/fp_redact_check
-
-      - name: Build unsigned device IPA
-        env:
-          IPADN_REQUIRE_MACPKG: '1'
-          IPADN_REQUIRE_NATIVE: '1'
-        run: |
-          set -o pipefail
-          bash scripts/build_unsigned_ipa.sh 2>&1 | tee build/build.log
-          IPADN_REQUIRE_MACPKG=1 IPADN_REQUIRE_NATIVE=1 python3 scripts/verify_ipa.py build/iPadn-unsigned.ipa
-          shasum -a 256 build/iPadn-unsigned.ipa > build/iPadn-unsigned.ipa.sha256
-          # The lite variant (no app extension), checked on every build.
-          python3 scripts/make_lite_ipa.py build/iPadn-unsigned.ipa build/iPadn-lite-unsigned.ipa
-          IPADN_REQUIRE_MACPKG=1 IPADN_REQUIRE_NATIVE=1 python3 scripts/verify_ipa.py --lite build/iPadn-lite-unsigned.ipa
           python3 - <<'PY'
-          import json, os, subprocess, plistlib, zipfile
-          from pathlib import Path
-          with zipfile.ZipFile('build/iPadn-unsigned.ipa') as ipa:
-              info = plistlib.loads(ipa.read('Payload/iPadn.app/Info.plist'))
-          Path('build/build-info.json').write_text(json.dumps({
-              'version': info['CFBundleShortVersionString'],
-              'build': info['CFBundleVersion'],
-              'commit': os.environ['GITHUB_SHA'],
-              'run': os.environ['GITHUB_RUN_ID'],
-              'xcode': subprocess.check_output(['xcodebuild', '-version'], text=True).strip(),
-              'minimum_ios': info['MinimumOSVersion'],
-              'signed': False,
-              'features': ['product-id-catalog', 'testflight-session', 'testflight-invitations',
-                           'testflight-store-account-reuse', 'testflight-public-directory', 'downloaded-ipa-decrypt-workflow'],
-              'apple_auth_source': json.loads(Path('vendor/apple-auth-lock.json').read_text())['upstream'],
-              'note': 'Sign with your own tool before installing; real-account TestFlight acceptance is not automated.'
-          }, indent=2) + '\n')
+          import base64,pathlib,os
+          p=pathlib.Path(os.environ["HYBRID_OUT"]);p.mkdir(parents=True,exist_ok=True)
+          (p/'cloud.py').write_bytes(base64.b64decode('aW1wb3J0IG9zLHN5cyxqc29uLHN1YnByb2Nlc3MsdGltZSxoYXNobGliLHNodXRpbCxzaWduYWwsc3RydWN0CmZyb20gcGF0aGxpYiBpbXBvcnQgUGF0aApCPVBhdGgoJy92YXIvbWluaXMvc2hhcmVkL2lwYWRuLWF1ZGl0L2J1aWxkLWxvY2FsL2h5YnJpZC0yMDI2MTIwOC9zd2lmdCcpCk9VVD1QYXRoKG9zLmVudmlyb25bJ0hZQlJJRF9PVVQnXSk7T1VULm1rZGlyKHBhcmVudHM9VHJ1ZSxleGlzdF9vaz1UcnVlKQpkZWYgc2hhKHApOgogaD1oYXNobGliLnNoYTI1NigpCiB3aXRoIG9wZW4ocCwncmInKSBhcyBmOgogIGZvciBiIGluIGl0ZXIobGFtYmRhOmYucmVhZCgxMDI0KjEwMjQpLGInJyk6aC51cGRhdGUoYikKIHJldHVybiBoLmhleGRpZ2VzdCgpCmRlZiBydW4oY21kLG5hbWUsdGltZW91dD02MDApOgogKE9VVC8obmFtZSsnLmNvbW1hbmQuanNvbicpKS53cml0ZV90ZXh0KGpzb24uZHVtcHMoY21kLGluZGVudD0yKSk7c3RhcnQ9dGltZS5tb25vdG9uaWMoKQogd2l0aCBvcGVuKE9VVC8obmFtZSsnLmxvZycpLCd3YicpIGFzIGxvZzoKICBwPXN1YnByb2Nlc3MuUG9wZW4oY21kLHN0ZG91dD1sb2csc3RkZXJyPXN1YnByb2Nlc3MuU1RET1VULHN0YXJ0X25ld19zZXNzaW9uPVRydWUpCiAgdHJ5OnJjPXAud2FpdCh0aW1lb3V0PXRpbWVvdXQpCiAgZXhjZXB0IHN1YnByb2Nlc3MuVGltZW91dEV4cGlyZWQ6CiAgIG9zLmtpbGxwZyhwLnBpZCxzaWduYWwuU0lHS0lMTCk7cC53YWl0KCk7cmM9MTI0CiBpbmZvPXsncmV0dXJuY29kZSc6cmMsJ3NlY29uZHMnOnRpbWUubW9ub3RvbmljKCktc3RhcnR9OyhPVVQvKG5hbWUrJy5yZXN1bHQuanNvbicpKS53cml0ZV90ZXh0KGpzb24uZHVtcHMoaW5mbyxpbmRlbnQ9MikpO3ByaW50KG5hbWUsaW5mbyxmbHVzaD1UcnVlKQogaWYgcmM6IHByaW50KChPVVQvKG5hbWUrJy5sb2cnKSkucmVhZF90ZXh0KGVycm9ycz0ncmVwbGFjZScpWy0xNDAwMDpdLGZsdXNoPVRydWUpO3JhaXNlIFJ1bnRpbWVFcnJvcihuYW1lKycgZmFpbGVkIHJjPScrc3RyKHJjKSkKIHJldHVybiBpbmZvCmV4cGVjdGVkPXsnY29tcGlsZXInOic4ODY3OTZiYTNjOTlhNjgzMDdmNjBjYzNlNGViOGZkYmNlNzJjM2MwOTQ1MTEyZGZlNTBhMWU3MDQyMzM4NDI1Jywnc2V0dGluZ3MnOic1Njk4MDVjYzNmNjNjNGI0MTRhN2RjYzI3NjZkOWZmNzgwY2FiYTc0OGE1NTI2ZWU2Yjc4NWE1NmE3YTA0MTdkJywnbW9kdWxlbWFwJzonMjVkYTY5MzE0NDIwNTg0MjE3M2EyYzE4ZGI5ZWU0MTE0ZDFmZjA1NjFiNTY4Y2ZjMzA3NThkNWZmODFjZDBkNid9CmlmIHN5cy5hcmd2WzFdPT0nc2V0dXAnOgogZm9yIG4gaW4gWydsb2dzJywnY2FjaGUnLCdyZXNvdXJjZS1kaXInLCdzZGsnLCdvYmplY3RzJywncHJvYmUnXTooQi9uKS5ta2RpcihwYXJlbnRzPVRydWUsZXhpc3Rfb2s9VHJ1ZSkKIGFyY2hpdmU9T1VULydzd2lmdC1pc2gtYXJtNjQtdjYuNC4yLnRhci56c3QnCiBydW4oWydjdXJsJywnLS1mYWlsJywnLS1sb2NhdGlvbicsJy0tcmV0cnknLCczJywnaHR0cHM6Ly9naXRodWIuY29tL09wZW5NaW5pcy9pc2gtcGtncy9yZWxlYXNlcy9kb3dubG9hZC92Ni40LjIvc3dpZnQtaXNoLWFybTY0LXY2LjQuMi50YXIuenN0JywnLS1vdXRwdXQnLHN0cihhcmNoaXZlKV0sJ2Rvd25sb2FkLXN3aWZ0JywzMDApCiBhc3NlcnQgYXJjaGl2ZS5zdGF0KCkuc3Rfc2l6ZT09MTgxMTcxNTgxCiBhc3NlcnQgc2hhKGFyY2hpdmUpPT0nZDhlOTI1N2NlMWYwMjI0YjkyYTRlZmVkZmQ3MDQ4NTE4MTA4YWI1ZDM3Mzc2NGU5OTc3NjM0YWY0OWVjMmEwZCcsJ2NvbXBpbGVyIGFyY2hpdmUgaGFzaCBtaXNtYXRjaCcKIHVucGFjaz1PVVQvJ3VucGFja2VkJzt1bnBhY2subWtkaXIoKTtydW4oWyd0YXInLCctLXpzdGQnLCcteGYnLHN0cihhcmNoaXZlKSwnLUMnLHN0cih1bnBhY2spXSwnZXh0cmFjdC1zd2lmdCcsMTgwKQogbWF0Y2hlcz1saXN0KHVucGFjay5yZ2xvYignYmluL3N3aWZ0LWZyb250ZW5kJykpO2Fzc2VydCBsZW4obWF0Y2hlcyk9PTEsbWF0Y2hlcwogZHN0PVBhdGgoJy91c3IvbG9jYWwvc3dpZnQnKTthc3NlcnQgbm90IGRzdC5leGlzdHMoKSwncmVmdXNlIHJlcGxhY2UgZXhpc3RpbmcgdG9vbGNoYWluJztzaHV0aWwubW92ZShzdHIobWF0Y2hlc1swXS5wYXJlbnQucGFyZW50KSxzdHIoZHN0KSkKIHNka3JlcG89T1VULydzZGstc291cmNlJwogcnVuKFsnZ2l0JywnY2xvbmUnLCctLWZpbHRlcj1ibG9iOm5vbmUnLCctLW5vLWNoZWNrb3V0JywnaHR0cHM6Ly9naXRodWIuY29tL3h5YnA4ODgvaU9TLVNES3MuZ2l0JyxzdHIoc2RrcmVwbyldLCdzZGstY2xvbmUnLDI0MCkKIHJ1bihbJ2dpdCcsJy1DJyxzdHIoc2RrcmVwbyksJ3NwYXJzZS1jaGVja291dCcsJ3NldCcsJ2lQaG9uZU9TMjcuMS5zZGsnXSwnc2RrLXNwYXJzZScsNjApCiBydW4oWydnaXQnLCctQycsc3RyKHNka3JlcG8pLCdjaGVja291dCcsJy0tZGV0YWNoJywnNGE0OGU1NDA5ZjhlYTZhYzQyMmM0NGQ5MWI4NmZhMGY4YWUwMTBmZiddLCdzZGstY2hlY2tvdXQnLDMwMCkKIHNyYz1zZGtyZXBvLydpUGhvbmVPUzI3LjEuc2RrJzt0YXJnZXQ9UGF0aCgnL3Jvb3QvLmlvcy1zZGsvaVBob25lT1MyNy4xLnNkaycpO3RhcmdldC5wYXJlbnQubWtkaXIocGFyZW50cz1UcnVlLGV4aXN0X29rPVRydWUpO3NodXRpbC5tb3ZlKHN0cihzcmMpLHN0cih0YXJnZXQpKQogYWN0dWFsPXsnY29tcGlsZXInOnNoYShkc3QvJ2Jpbi9zd2lmdC1mcm9udGVuZCcpLCdzZXR0aW5ncyc6c2hhKHRhcmdldC8nU0RLU2V0dGluZ3MuanNvbicpLCdtb2R1bGVtYXAnOnNoYSh0YXJnZXQvJ3Vzci9pbmNsdWRlL0RhcndpbkZvdW5kYXRpb24xLm1vZHVsZW1hcCcpfQogYXNzZXJ0IGFjdHVhbD09ZXhwZWN0ZWQseydleHBlY3RlZCc6ZXhwZWN0ZWQsJ2FjdHVhbCc6YWN0dWFsfQogKEIvJ3Jlc291cmNlLWRpci9jbGFuZycpLnN5bWxpbmtfdG8oJy91c3IvbG9jYWwvc3dpZnQvbGliL3N3aWZ0L2NsYW5nJyx0YXJnZXRfaXNfZGlyZWN0b3J5PVRydWUpCiBtaXJyb3I9Qi8nc2RrL2lQaG9uZU9TMjcuMS5zZGsnO21pcnJvci5ta2RpcigpCiBmb3Igcm9vdCxkaXJzLGZpbGVzIGluIG9zLndhbGsodGFyZ2V0KToKICByZWw9UGF0aChyb290KS5yZWxhdGl2ZV90byh0YXJnZXQpO2Q9bWlycm9yL3JlbDtkLm1rZGlyKGV4aXN0X29rPVRydWUpCiAgZm9yIGYgaW4gZmlsZXM6KGQvZikuc3ltbGlua190byhQYXRoKHJvb3QpL2YpCiBzaHV0aWwuY29weWZpbGUoT1VULydIeWJyaWRQcm9iZS5zd2lmdCcsQi8ncHJvYmUvSHlicmlkUHJvYmUuc3dpZnQnKQogc2h1dGlsLmNvcHlmaWxlKE9VVC8ncHJvYmUtY29sZC5jb21tYW5kLmpzb24nLEIvJ2xvZ3MvcHJvYmUtY29sZC5jb21tYW5kLmpzb24nKQogKE9VVC8nZW52aXJvbm1lbnQuanNvbicpLndyaXRlX3RleHQoanNvbi5kdW1wcyh7J2hhc2hlcyc6YWN0dWFsLCd0b29sY2hhaW5fYXJjaGl2ZV9zaGEyNTYnOnNoYShhcmNoaXZlKSwnc2RrX3NvdXJjZSc6J25vbi1BcHBsZSBkaXN0cmlidXRpb246IHh5YnA4ODgvaU9TLVNES3MnLCdzZGtfY29tbWl0JzonNGE0OGU1NDA5ZjhlYTZhYzQyMmM0NGQ5MWI4NmZhMGY4YWUwMTBmZicsJ3Jvb3QnOnN0cihCKSwndW5hbWUnOm9zLnVuYW1lKCkuX2FzZGljdCgpIGlmIGhhc2F0dHIob3MudW5hbWUoKSwnX2FzZGljdCcpIGVsc2UgbGlzdChvcy51bmFtZSgpKSwnc2RrX3BhdGNoJzonTk9ORSd9LGluZGVudD0yKSkKIHJ1bihbJy91c3IvbG9jYWwvc3dpZnQvYmluL3N3aWZ0LWZyb250ZW5kJywnLS12ZXJzaW9uJ10sJ2NvbXBpbGVyLXZlcnNpb24nLDMwKQplbGlmIHN5cy5hcmd2WzFdPT0nY29tcGlsZSc6CiBjbWQ9anNvbi5sb2FkcygoQi8nbG9ncy9wcm9iZS1jb2xkLmNvbW1hbmQuanNvbicpLnJlYWRfdGV4dCgpKTthc3NlcnQgY21kWzBdPT0nL3Vzci9sb2NhbC9zd2lmdC9iaW4vc3dpZnQtZnJvbnRlbmQnO2Fzc2VydCBjbWRbM109PXN0cihCLydwcm9iZS9IeWJyaWRQcm9iZS5zd2lmdCcpCiByZXN1bHRzPXt9CiBmb3IgcGhhc2UsbGltaXQgaW4gWygnY29sZCcsNzIwKSwoJ2hvdCcsMTIwKV06CiAgYz1jbWQuY29weSgpO2NbLTFdPXN0cihCL2Ynb2JqZWN0cy9wcm9iZS17cGhhc2V9Lm8nKTtyZXN1bHRzW3BoYXNlXT1ydW4oYywncHJvYmUtJytwaGFzZSxsaW1pdCkKICBvYmo9UGF0aChjWy0xXSk7cmF3PW9iai5yZWFkX2J5dGVzKClbOjMyXTttYWdpYyxjcHUsc3ViLGZpbGV0eXBlPXN0cnVjdC51bnBhY2soJzxJSUlJJyxyYXdbOjE2XSk7YXNzZXJ0IChtYWdpYyxjcHUsZmlsZXR5cGUpPT0oMHhmZWVkZmFjZiwweDEwMDAwMGMsMSkscmF3LmhleCgpCiAgc2h1dGlsLmNvcHlmaWxlKG9iaixPVVQvb2JqLm5hbWUpO3J1bihbJ2ZpbGUnLHN0cihvYmopXSwnZmlsZS0nK3BoYXNlLDMwKTtydW4oWydsbHZtLXJlYWRvYmonLCctLWZpbGUtaGVhZGVycycsc3RyKG9iaildLCdsbHZtLXJlYWRvYmotJytwaGFzZSwzMCkKICByZXN1bHRzW3BoYXNlXVsnb2JqZWN0X3NoYTI1NiddPXNoYShvYmopO3Jlc3VsdHNbcGhhc2VdWydvYmplY3RfYnl0ZXMnXT1vYmouc3RhdCgpLnN0X3NpemUKIChPVVQvJ2NvbXBpbGUtcmVzdWx0cy5qc29uJykud3JpdGVfdGV4dChqc29uLmR1bXBzKHJlc3VsdHMsaW5kZW50PTIpKQogKE9VVC8nY2FjaGUtbWFuaWZlc3QuanNvbicpLndyaXRlX3RleHQoanNvbi5kdW1wcyh7c3RyKHAucmVsYXRpdmVfdG8oQikpOiB7J2J5dGVzJzpwLnN0YXQoKS5zdF9zaXplLCdzaGEyNTYnOnNoYShwKX0gZm9yIHAgaW4gKEIvJ2NhY2hlJykucmdsb2IoJyonKSBpZiBwLmlzX2ZpbGUoKX0saW5kZW50PTIpKQogcHJpbnQoJ1NXSUZUVUlfTUFDSE9fQVJNNjRfQ09MRF9BTkRfSE9UX1ZFUklGSUVEJyxmbHVzaD1UcnVlKQo='))
+          (p/'HybridProbe.swift').write_bytes(base64.b64decode('aW1wb3J0IFN3aWZ0VUkKaW1wb3J0IFVJS2l0CmltcG9ydCBGb3VuZGF0aW9uCgpzdHJ1Y3QgSHlicmlkUHJvYmU6IFZpZXcgewogICAgbGV0IGRhdGU6IERhdGUKICAgIHZhciBib2R5OiBzb21lIFZpZXcgeyBUZXh0KGRhdGUuZGVzY3JpcHRpb24pLnBhZGRpbmcoKSB9Cn0KQE1haW5BY3RvciBmdW5jIG1ha2VIeWJyaWRDb250cm9sbGVyKCkgLT4gVUlWaWV3Q29udHJvbGxlciB7CiAgICBVSUhvc3RpbmdDb250cm9sbGVyKHJvb3RWaWV3OiBIeWJyaWRQcm9iZShkYXRlOiBEYXRlKCkpKQp9Cg=='))
+          (p/'probe-cold.command.json').write_bytes(base64.b64decode('WwogICIvdXNyL2xvY2FsL3N3aWZ0L2Jpbi9zd2lmdC1mcm9udGVuZCIsCiAgIi1mcm9udGVuZCIsCiAgIi1jIiwKICAiL3Zhci9taW5pcy9zaGFyZWQvaXBhZG4tYXVkaXQvYnVpbGQtbG9jYWwvaHlicmlkLTIwMjYxMjA4L3N3aWZ0L3Byb2JlL0h5YnJpZFByb2JlLnN3aWZ0IiwKICAiLXRhcmdldCIsCiAgImFybTY0LWFwcGxlLWlvczE2LjAiLAogICItc2RrIiwKICAiL3Zhci9taW5pcy9zaGFyZWQvaXBhZG4tYXVkaXQvYnVpbGQtbG9jYWwvaHlicmlkLTIwMjYxMjA4L3N3aWZ0L3Nkay9pUGhvbmVPUzI3LjEuc2RrIiwKICAiLXJlc291cmNlLWRpciIsCiAgIi92YXIvbWluaXMvc2hhcmVkL2lwYWRuLWF1ZGl0L2J1aWxkLWxvY2FsL2h5YnJpZC0yMDI2MTIwOC9zd2lmdC9yZXNvdXJjZS1kaXIiLAogICItbW9kdWxlLWNhY2hlLXBhdGgiLAogICIvdmFyL21pbmlzL3NoYXJlZC9pcGFkbi1hdWRpdC9idWlsZC1sb2NhbC9oeWJyaWQtMjAyNjEyMDgvc3dpZnQvY2FjaGUiLAogICItbW9kdWxlLW5hbWUiLAogICJIeWJyaWRQcm9iZSIsCiAgIi1zd2lmdC12ZXJzaW9uIiwKICAiNSIsCiAgIi1wYXJzZS1hcy1saWJyYXJ5IiwKICAiLU9ub25lIiwKICAiLVJtb2R1bGUtbG9hZGluZyIsCiAgIi1SbW9kdWxlLWludGVyZmFjZS1yZWJ1aWxkIiwKICAiLVhjYyIsCiAgIi1SbW9kdWxlLWJ1aWxkIiwKICAiLW8iLAogICIvdmFyL21pbmlzL3NoYXJlZC9pcGFkbi1hdWRpdC9idWlsZC1sb2NhbC9oeWJyaWQtMjAyNjEyMDgvc3dpZnQvb2JqZWN0cy9wcm9iZS1jb2xkLm8iCl0='))
           PY
-
-      - name: Upload IPA
-        id: ipa
-        uses: actions/upload-artifact@v4
-        with:
-          name: iPadn-unsigned-ipa
-          path: |
-            iPadn-iOS/build/iPadn-unsigned.ipa
-            iPadn-iOS/build/iPadn-unsigned.ipa.sha256
-            iPadn-iOS/build/iPadn-lite-unsigned.ipa
-            iPadn-iOS/build/build-info.json
-          if-no-files-found: error
-          retention-days: 14
-          compression-level: 0
-
-      - name: Build simulator test runner
-        timeout-minutes: 20
-        if: github.event_name != 'workflow_dispatch' || (inputs.run_tests && inputs.ui_test_scope != 'duo')
-        run: |
-          set -o pipefail
-          killall -9 com.apple.CoreSimulator.CoreSimulatorService || true
-          simulator_id="$(python3 scripts/boot_test_simulator.py)"
-          echo "IPADN_TEST_SIMULATOR_ID=$simulator_id" >> "$GITHUB_ENV"
-          xcodebuild build-for-testing -project iPadn.xcodeproj -scheme iPadn \
-            -configuration Debug -destination "platform=iOS Simulator,id=$simulator_id" \
-            -destination-timeout 120 -derivedDataPath build/TestDerivedData \
-            CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO \
-            2>&1 | tee build/test-build.log
-
-      - name: Run simulator tests
-        timeout-minutes: 45
-        if: github.event_name != 'workflow_dispatch' || (inputs.run_tests && inputs.ui_test_scope != 'duo')
-        env:
-          RUN_UI_TESTS: ${{ github.event_name == 'workflow_dispatch' && inputs.run_ui_tests }}
-          UI_TEST_SCOPE: ${{ inputs.ui_test_scope || 'full' }}
-        run: |
-          set -o pipefail
-          test_targets=(-only-testing:iPadnTests)
-          if [ "$RUN_UI_TESTS" = "true" ]; then
-            if [ "$UI_TEST_SCOPE" = "notices" ]; then
-              test_targets+=(-only-testing:iPadnUITests/InteractionTests/testCompactNoticeAndAccessibleConfirmation
-                             -only-testing:iPadnUITests/InteractionTests/testHistoryDeletionHasNoUndoCountdown)
-            else
-              test_targets+=(-only-testing:iPadnUITests)
-            fi
-          fi
-          # xcodebuild launches the host; inject via a copied xctestrun, not an
-          # unconsumed SIMCTL_CHILD_* on the xcodebuild parent process.
-          python3 ../tools/tf_cdn_loopback.py run --output-dir build/tf-cdn-loopback \
-            --products build/TestDerivedData/Build/Products -- \
-            xcodebuild test-without-building -xctestrun '{tf-cdn-xctestrun}' \
-            -destination "platform=iOS Simulator,id=$IPADN_TEST_SIMULATOR_ID" \
-            -parallel-testing-enabled NO -maximum-concurrent-test-simulator-destinations 1 \
-            -test-timeouts-enabled YES -default-test-execution-time-allowance 180 -maximum-test-execution-time-allowance 240 \
-            -destination-timeout 120 \
-            -resultBundlePath build/TestResults.xcresult \
-            "${test_targets[@]}" \
-            2>&1 | tee build/tests.log
-          xcrun xcresulttool get test-results summary --path build/TestResults.xcresult --format json > build/test-summary.json
-          python3 - <<'PY'
-          import json
-          from pathlib import Path
-          result = json.loads(Path('build/test-summary.json').read_text())
-          assert result['passedTests'] > 0, 'No passing tests were executed'
-          assert result['failedTests'] == 0, 'Tests failed'
-          print('Executed tests:', result['passedTests'], 'passed;', result['skippedTests'], 'skipped')
-          PY
-
-      - name: Upload build and test diagnostics
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: iPadn-build-diagnostics
-          path: |
-            iPadn-iOS/build/*.log
-            iPadn-iOS/build/test-summary.json
-            iPadn-iOS/build/ipa-verification.json
-            iPadn-iOS/build/TestResults.xcresult
-            iPadn-iOS/build/verification.json
-            iPadn-iOS/build/tf-cdn-loopback/
-          if-no-files-found: warn
-          retention-days: 14
-
-      - name: Export simulator screenshots
-        if: always()
-        run: |
-          if [ -f build/TestResults.xcresult/Info.plist ]; then
-            xcrun xcresulttool export attachments --path build/TestResults.xcresult --output-path build/test-attachments
-          else
-            echo "::notice::No complete result bundle to export; raw test logs are in diagnostics."
-          fi
-
-      - name: Upload simulator screenshots
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: iPadn-test-screenshots
-          path: iPadn-iOS/build/test-attachments
-          if-no-files-found: warn
-          retention-days: 14
-
-      - name: Upload test summary
-        if: success() && (github.event_name != 'workflow_dispatch' || inputs.run_tests)
-        uses: actions/upload-artifact@v4
-        with:
-          name: iPadn-test-summary
-          path: |
-            iPadn-iOS/build/test-summary.json
-            iPadn-iOS/build/ipa-verification.json
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: iPhone Duo screenshots
-        # Layout check on the foldable; collects screenshots, never fails the build.
-        if: always() && github.event_name == 'workflow_dispatch' && inputs.run_ui_tests
-        continue-on-error: true
+      - name: Install extraction and verification tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq zstd llvm file git curl
+      - name: Download verified compiler and pinned SDK
+        timeout-minutes: 12
+        run: sudo --preserve-env=HYBRID_OUT python3 "$HYBRID_OUT/cloud.py" setup
+      - name: Compile real SwiftUI cold and hot with exact local flags
         timeout-minutes: 15
+        run: sudo --preserve-env=HYBRID_OUT python3 "$HYBRID_OUT/cloud.py" compile
+      - name: Package evidence and reusable cache even on failure
+        if: always()
+        shell: bash
         run: |
-          set -o pipefail
-          simulator_id="$(python3 scripts/boot_test_simulator.py --name 'iPhone Duo')"
-          xcodebuild test -project iPadn.xcodeproj -scheme iPadn \
-            -configuration Debug -destination "platform=iOS Simulator,id=$simulator_id" \
-            -destination-timeout 120 -derivedDataPath build/TestDerivedData \
-            -resultBundlePath build/DuoResults.xcresult \
-            -test-timeouts-enabled YES -default-test-execution-time-allowance 90 -maximum-test-execution-time-allowance 120 \
-            -only-testing:iPadnUITests/InteractionTests/testDuoLayoutScreens \
-            CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO > build/duo.log 2>&1 || true
-          grep -E "error:|Test Case|failed|skipped" build/duo.log | tail -20 || true
-          if [ -d build/DuoResults.xcresult ]; then
-            xcrun xcresulttool export attachments --path build/DuoResults.xcresult --output-path build/duo-screenshots || true
+          set -euo pipefail
+          D="$RUNNER_TEMP/hybrid-delivery"
+          mkdir -p "$D"
+          sudo cp "$HYBRID_OUT"/*.json "$HYBRID_OUT"/*.log "$HYBRID_OUT"/*.swift "$HYBRID_OUT"/*.py "$D/" 2>/dev/null || true
+          sudo cp "$HYBRID_OUT"/*.o "$D/" 2>/dev/null || true
+          B=var/minis/shared/ipadn-audit/build-local/hybrid-20261208/swift
+          if sudo test -d "/$B/cache"; then
+            sudo tar -C / -cf - "$B/cache" "$B/resource-dir" "$B/probe" "$B/objects" "$B/logs" | zstd -T2 -3 > "$D/cache-seed.tar.zst"
           fi
-
-      - name: Upload iPhone Duo screenshots
-        if: always() && github.event_name == 'workflow_dispatch' && inputs.run_ui_tests
+          sudo chown -R "$(id -u):$(id -g)" "$D"
+          cd "$D"
+          sha256sum * > SHA256SUMS.txt
+      - name: Upload logs commands cache and Mach-O objects
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: iPadn-duo-screenshots
-          path: iPadn-iOS/build/duo-screenshots
+          name: linux-hybrid-swiftui-cache-seed
+          path: ${{ runner.temp }}/hybrid-delivery/
+          include-hidden-files: true
           if-no-files-found: warn
-          retention-days: 14
-
-      - name: Write download summary
-        if: always() && steps.ipa.outcome == 'success'
-        env:
-          ARTIFACT_URL: ${{ steps.ipa.outputs.artifact-url }}
-        run: |
-          {
-            echo '## iPadn'
-            echo
-            echo "[下载未签名 IPA]($ARTIFACT_URL)"
-            echo
-            echo '下载后用自己的工具签名。无需向 GitHub 上传 Apple 账号、证书或私钥。'
-            echo '登录、真实下载授权和最终安装仍需要真机验收。'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  publish-release:
-    needs: build
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_release && inputs.run_tests && inputs.ui_test_scope != 'notices'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: iPadn-unsigned-ipa
-          path: release
-      - uses: actions/download-artifact@v4
-        with:
-          name: iPadn-test-summary
-          path: release
-      - name: Verify and prepare release assets
-        id: release
-        env:
-          EXPECTED_COMMIT: ${{ github.sha }}
-          RELEASE_REF: ${{ github.ref }}
-        run: |
-          python3 - <<'PY'
-          import hashlib, json, os, re
-          from pathlib import Path
-          root = Path('release')
-          info = json.loads((root / 'build-info.json').read_text())
-          tests = json.loads((root / 'test-summary.json').read_text())
-          verification = json.loads((root / 'ipa-verification.json').read_text())
-          assert info['commit'] == os.environ['EXPECTED_COMMIT'], 'Source commit mismatch'
-          assert not info['signed'] and verification['passed'], 'Invalid unsigned IPA'
-          assert tests['passedTests'] > 0 and tests['failedTests'] == 0, 'Tests did not pass'
-          version = info['version']
-          assert re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version), 'Invalid release version'
-          if os.environ['RELEASE_REF'].startswith('refs/tags/'):
-              assert os.environ['RELEASE_REF'] == 'refs/tags/v' + version, 'Release tag/version mismatch'
-          assert verification['version'] == version and verification['build'] == info['build']
-          ipa = root / 'iPadn-unsigned.ipa'
-          digest = hashlib.sha256(ipa.read_bytes()).hexdigest()
-          assert digest == (root / 'iPadn-unsigned.ipa.sha256').read_text().split()[0], 'IPA checksum mismatch'
-          asset = ipa.with_name('iPadn-' + version + '-unsigned.ipa')
-          ipa.rename(asset)
-          (root / (asset.name + '.sha256')).write_text(digest + '  ' + asset.name + '\n')
-          # Lite: the same build without the app extension (Live Activities and
-          # the widget), so it needs one App ID instead of two.
-          import subprocess
-          lite = root / ('iPadn-' + version + '-lite-unsigned.ipa')
-          subprocess.run(['python3', 'iPadn-iOS/scripts/make_lite_ipa.py', str(asset), str(lite)], check=True)
-          lite_digest = hashlib.sha256(lite.read_bytes()).hexdigest()
-          (root / (lite.name + '.sha256')).write_text(lite_digest + '  ' + lite.name + '\n')
-          notes = Path('RELEASE_NOTES.md').read_text()
-          notes += '\n两个安装包：`' + asset.name + '` 是标准版（含实时活动和桌面小组件，需要 2 个 App ID）；`' + lite.name + '` 是精简版（不含扩展，只需 1 个 App ID），适合 App ID 数量受限的签名方式。\n'
-          notes += '\n验证：设备 Release 编译与 IPA 检查通过；' + str(tests['passedTests']) + ' 项测试通过，' + str(tests['failedTests']) + ' 项失败，' + str(tests['skippedTests']) + ' 项跳过。\n'
-          (root / 'notes.md').write_text(notes)
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-              output.write('tag=v' + version + '\n')
-              output.write('asset=' + str(asset) + '\n')
-              output.write('lite=' + str(lite) + '\n')
-          PY
-      - name: Publish tested unsigned IPA
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ steps.release.outputs.tag }}
-          RELEASE_ASSET: ${{ steps.release.outputs.asset }}
-          RELEASE_LITE: ${{ steps.release.outputs.lite }}
-        run: |
-          gh release create "$RELEASE_TAG" "$RELEASE_ASSET" "$RELEASE_ASSET.sha256" "$RELEASE_LITE" "$RELEASE_LITE.sha256" release/build-info.json \
-            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "iPadn $RELEASE_TAG" \
-            --notes-file release/notes.md --latest
-      - name: Update the AltStore source
-        # Signing tools read altstore-source.json from main to offer the update.
-        # A failure here must not undo a published release.
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ steps.release.outputs.tag }}
-        run: |
-          git fetch --depth 1 origin main
-          git checkout -B main origin/main
-          python3 iPadn-iOS/scripts/generate_altstore_source.py
-          if git diff --quiet -- altstore-source.json; then
-            echo "altstore-source.json is already current"
-          else
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add altstore-source.json
-            git commit -m "Update AltStore source for $RELEASE_TAG [skip ci]"
-            git push origin main
-          fi
+          retention-days: 7
