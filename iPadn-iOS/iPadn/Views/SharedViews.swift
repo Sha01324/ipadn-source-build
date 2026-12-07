@@ -142,8 +142,6 @@ struct StoreDownloadActionButton: View {
     var alignment: Alignment = .center
     var idleAccessibilityLabel: String? = nil
     var onEnqueued: (() -> Void)? = nil
-    var onRequireVerification: (() -> Void)? = nil
-    var onRequireReauthentication: ((String?) -> Void)? = nil
 
     private var platform: AppPlatform { platformOverride ?? store.settings.store.platform }
 
@@ -170,9 +168,7 @@ struct StoreDownloadActionButton: View {
             platform: platform,
             versionID: versionID,
             marketingVersion: marketingVersion,
-            onEnqueued: onEnqueued,
-            onRequireVerification: onRequireVerification,
-            onRequireReauthentication: onRequireReauthentication
+            onEnqueued: onEnqueued
         )
     }
 }
@@ -276,6 +272,7 @@ struct RootView: View {
     #if canImport(TestFlightKit)
     @ObservedObject private var tfBadge = TFTransferBadge.shared
     #endif
+    @State private var authenticationSheetID: UUID?
     @State private var completedPackageIDs: Set<UUID> = []
     @State private var seededCompletedPackages = false
     @State private var handledPackageProbe = false
@@ -509,31 +506,45 @@ struct RootView: View {
                 Text("来源：\(prompt.url.host ?? "")\n\(prompt.displayURL)\n\n外部直链下载完成后不会自动安装，可在「下载」页手动检查或安装。")
             }
         }
-        .sheet(item: $store.verificationRequest) { request in
-            ExistingAccountVerificationView(accountID: request.accountID) {
-                // Runs after the sheet has closed, so a retry can present again.
-                let retry = request.retry
-                Task { @MainActor in try? await Task.sleep(for: .milliseconds(400)); retry?() }
+        .sheet(item: Binding(
+            get: { store.authenticationRequest },
+            set: { if $0 == nil { store.authenticationPresentationClosed() } }
+        ), onDismiss: {
+            guard let id = authenticationSheetID else { return }
+            authenticationSheetID = nil
+            store.authenticationSheetDismissed(id)
+        }) { request in
+            Group {
+                switch request.kind {
+                case .verification:
+                    if let accountID = request.accountID {
+                        ExistingAccountVerificationView(accountID: accountID) {
+                            store.authenticationSucceeded(request.id)
+                        }
+                    }
+                case .login:
+                    NavigationStack {
+                        LoginView(initialAccountID: request.accountID) {
+                            store.authenticationSucceeded(request.id)
+                        }
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("取消") { store.cancelAuthentication(request.id) }
+                            }
+                        }
+                    }
+                }
+            }
+            .id(request.id)
+            .onAppear {
+                authenticationSheetID = request.id
+                store.authenticationSheetPresented(request.id)
             }
         }
         .sheet(item: $store.installingJob) { job in
             PackageInstallationView(job: job).sheetNotice()
                 .environmentObject(store)
                 .environmentObject(downloads)
-        }
-        .sheet(item: $store.loginPrompt) { prompt in
-            NavigationStack {
-                LoginView(initialAccountID: prompt.accountID) {
-                    let retry = prompt.retry
-                    store.loginPrompt = nil
-                    Task { @MainActor in try? await Task.sleep(for: .milliseconds(350)); retry?() }
-                }
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("取消") { store.loginPrompt = nil }
-                    }
-                }
-            }
         }
         .background {
             if let web = signer.webView {
@@ -584,6 +595,9 @@ struct RootView: View {
             }
         case .accounts:
             AccountsTabStack(nav: store.accountNav)
+        case .search:
+            NavigationStack { page(id) }
+                .id(store.searchNavigationRevision)
         default:
             NavigationStack { page(id) }
         }

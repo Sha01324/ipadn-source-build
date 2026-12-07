@@ -1041,6 +1041,102 @@ final class InteractionTests: XCTestCase {
         app.terminate()
     }
 
+    private func navigationPreviewApp(proMode: Bool = false) -> XCUIApplication {
+        let app = Self.launchableApp()
+        app.launchArguments += ["--visual-preview", "--navigation-preview"]
+        if proMode { app.launchArguments += ["--navigation-pro"] }
+        app.launch()
+        return app
+    }
+
+    private func openNavigationFavorite(in app: XCUIApplication) {
+        let favorite = app.buttons["favorite.preview-app"]
+        for _ in 0..<4 { if favorite.exists && favorite.isHittable { break }; app.swipeUp() }
+        XCTAssertTrue(favorite.waitForExistence(timeout: 10))
+        favorite.tap()
+        XCTAssertTrue(app.buttons["app.copy-id"].waitForExistence(timeout: 5))
+    }
+
+    func testExternalURLAndIntentReplaceVisibleDetailWithNewSearchResults() {
+        // Run this same scenario on compact iPhone / narrow iPad and regular iPad destinations.
+        for trigger in ["navigation.url", "navigation.intent"] {
+            let app = navigationPreviewApp()
+            openNavigationFavorite(in: app)
+            app.buttons["navigation.accounts"].tap()
+            app.buttons[trigger].tap()
+            let result = app.buttons["search.result.1232780281"]
+            XCTAssertTrue(result.waitForExistence(timeout: 10), "External search must reveal B, not leave A visible")
+            XCTAssertTrue(result.isHittable)
+            XCTAssertFalse(app.buttons["app.copy-id"].exists)
+            result.tap()
+            XCTAssertTrue(app.buttons["app.copy-id"].waitForExistence(timeout: 5))
+            // The search tab is already selected; repeating B must also pop B's detail.
+            app.buttons[trigger].tap()
+            XCTAssertTrue(result.waitForExistence(timeout: 5))
+            XCTAssertTrue(result.isHittable)
+            XCTAssertFalse(app.buttons["app.copy-id"].exists)
+            app.terminate()
+        }
+    }
+
+    func testOrdinaryCompactTabChangesPreserveSearchDetail() throws {
+        let app = navigationPreviewApp()
+        defer { app.terminate() }
+        try XCTSkipUnless(app.tabBars.firstMatch.waitForExistence(timeout: 5), "Persistent search stacks are a compact-layout contract")
+        openNavigationFavorite(in: app)
+        app.buttons["navigation.accounts"].tap()
+        app.buttons["navigation.search"].tap()
+        XCTAssertTrue(app.buttons["app.copy-id"].waitForExistence(timeout: 5), "Ordinary tab changes must not reset the compact search stack")
+    }
+
+    private func leaveAccountMaintenanceForSearch(in app: XCUIApplication) {
+        app.buttons["navigation.accounts"].tap()
+        let settings = app.buttons["accounts.settings"]
+        for _ in 0..<4 { if settings.exists && settings.isHittable { break }; app.swipeUp() }
+        XCTAssertTrue(settings.waitForExistence(timeout: 10))
+        settings.tap()
+        openSettingsPage("maintenance", in: app)
+        XCTAssertTrue(app.buttons["settings.export-backup"].waitForExistence(timeout: 5))
+        app.buttons["navigation.search"].tap()
+        app.buttons["navigation.accounts"].tap()
+        XCTAssertTrue(app.buttons["settings.export-backup"].waitForExistence(timeout: 5), "Ordinary account tab reentry preserves its old path")
+        app.buttons["navigation.search"].tap()
+    }
+
+    func testExplicitSwitchAccountErrorReturnsToAccountList() {
+        for proMode in [false, true] {
+            let app = navigationPreviewApp(proMode: proMode)
+            leaveAccountMaintenanceForSearch(in: app)
+            app.buttons["navigation.account-error"].tap()
+            let action = app.alerts.buttons["切换账号"]
+            XCTAssertTrue(action.waitForExistence(timeout: 5))
+            action.tap()
+            XCTAssertTrue(app.buttons["accounts.settings"].waitForExistence(timeout: 5))
+            XCTAssertFalse(app.buttons["settings.export-backup"].exists)
+            app.terminate()
+        }
+    }
+
+    func testSearchAccountMenuOpensNamedExpiredAccountWithoutSelectingIt() {
+        for proMode in [false, true] {
+            let app = navigationPreviewApp(proMode: proMode)
+            leaveAccountMaintenanceForSearch(in: app)
+            let menu = app.buttons["切换或管理账号"]
+            XCTAssertTrue(menu.waitForExistence(timeout: 5))
+            menu.tap()
+            let expired = app.buttons["second@example.com（需重新登录）"]
+            XCTAssertTrue(expired.waitForExistence(timeout: 5))
+            expired.tap()
+            XCTAssertTrue(app.staticTexts["重新登录"].waitForExistence(timeout: 5))
+            let email = app.textFields["邮箱或电话号码"]
+            XCTAssertTrue(email.waitForExistence(timeout: 5))
+            XCTAssertEqual(email.value as? String, "second@example.com")
+            XCTAssertFalse(app.buttons["settings.export-backup"].exists)
+            // Do not submit a password; the Core test also checks activeID remains demo@example.com.
+            app.terminate()
+        }
+    }
+
     private func revealActions(on element: XCUIElement) {
         // A partial swipe deliberately tests the revealed button separately
         // from the full-swipe commit threshold.

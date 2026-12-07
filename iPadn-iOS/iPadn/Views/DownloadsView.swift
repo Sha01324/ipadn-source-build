@@ -1347,13 +1347,25 @@ struct DownloadsView: View {
         if pendingDeleteCount == 0 { store.infoMessage = AppText.text("任务处理完成后才能删除") }
         else { confirmingDelete = true }
     }
-    private func perform(_ operation: @escaping () async throws -> Void) {
+    private func perform(_ operation: @escaping () async throws -> Void, authenticationID: UUID = UUID()) {
         guard !actionBusy else { return }; actionBusy = true
+        let accountID = store.apple.activeID
         Task {
             defer { actionBusy = false }
             do { try await SAPSigner.$userInitiated.withValue(true) { try await operation() } }
             catch is CancellationError { }
-            catch AppleLoginError.verificationRequired { store.requestVerification { perform(operation) } }
+            catch AppleLoginError.verificationRequired {
+                guard !Task.isCancelled, store.apple.activeID == accountID else { return }
+                store.requestVerification(operationID: authenticationID, accountID: accountID) {
+                    perform(operation, authenticationID: authenticationID)
+                }
+            }
+            catch AppleAuthError.reauthenticationRequired {
+                guard !Task.isCancelled, store.apple.activeID == accountID else { return }
+                store.requestLogin(accountID: accountID, operationID: authenticationID) {
+                    perform(operation, authenticationID: authenticationID)
+                }
+            }
             catch { store.errorMessage = error.localizedDescription }
         }
     }

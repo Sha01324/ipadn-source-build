@@ -9,8 +9,7 @@ struct SearchAppIntent: AppIntent {
     static var parameterSummary: some ParameterSummary { Summary("搜索 \(\.$query)") }
     @MainActor func perform() async throws -> some IntentResult {
         _ = try SearchQuery.parse(query)
-        AppContainer.shared.selectTab(.search)
-        AppContainer.shared.search(query)
+        AppContainer.shared.openExternalSearch(query)
         return .result()
     }
 }

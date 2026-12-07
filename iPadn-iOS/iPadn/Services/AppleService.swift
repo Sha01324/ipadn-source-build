@@ -31,6 +31,13 @@ final class AppleService: ObservableObject {
         LocalResources.defaults.set(id, forKey: LocalResources.guid)
     }
 
+    #if DEBUG
+    /// Navigation fixtures never load the host's Keychain or active-account defaults.
+    init(navigationTestSigner: SAPSigner) {
+        signer = navigationTestSigner
+    }
+    #endif
+
     init(signer: SAPSigner) {
         self.signer = signer
         do { accounts = try KeychainStore.load() } catch { accountStorageError = error.localizedDescription }
@@ -1846,9 +1853,9 @@ enum AppleLoginResponse {
 
 #if DEBUG
 extension AppleService {
-    func prepareAccountPreview() {
+    func prepareAccountPreview(expiredSecondAccount: Bool = false) {
         accountStorageError = nil
-        accounts = [AppleAccount(id: "demo@example.com", name: PreviewData.chinese ? "示例账号" : "Alex Morgan", password: "", cookie: "", dsid: "100000001", passwordToken: "preview-session", storeFront: "", fullStoreFront: ""), AppleAccount(id: "second@example.com", name: PreviewData.chinese ? "另一个账号" : "Sam Lee", password: "", cookie: "", dsid: "100000002", passwordToken: "preview-session", storeFront: "", fullStoreFront: "")]
+        accounts = [AppleAccount(id: "demo@example.com", name: PreviewData.chinese ? "示例账号" : "Alex Morgan", password: "", cookie: "", dsid: "100000001", passwordToken: "preview-session", storeFront: "", fullStoreFront: ""), AppleAccount(id: "second@example.com", name: PreviewData.chinese ? "另一个账号" : "Sam Lee", password: "", cookie: "", dsid: "100000002", passwordToken: expiredSecondAccount ? "" : "preview-session", storeFront: "", fullStoreFront: "")]
         activeID = accounts.first?.id
     }
 }

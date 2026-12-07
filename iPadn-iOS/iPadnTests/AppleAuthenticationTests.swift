@@ -1,3 +1,4 @@
+#if !AUTHENTICATION_NATIVE_TEST
 import XCTest
 @testable import iPadn
 
@@ -420,4 +421,180 @@ final class AppleAuthenticationTests: XCTestCase {
         XCTAssertEqual(AppleAuthentication.errorCode(SAPRuntimeError.webProcessTerminated), "error=sap-web-terminated")
         XCTAssertEqual(AppleAuthentication.errorCode(SAPRuntimeError.loadTimeout), "error=sap-load-timeout")
     }
+
+    func testConcurrentAndDuplicate() throws { try AuthenticationLifecycleChecks.concurrentAndDuplicate() }
+    func testLoginAndVerificationSerialize() throws { try AuthenticationLifecycleChecks.loginAndVerificationSerialize() }
+    func testCancellationAndAccountSwitch() throws { try AuthenticationLifecycleChecks.cancellationAndAccountSwitch() }
+    func testCancelOneIntentKeepsOthers() throws { try AuthenticationLifecycleChecks.cancelOneIntentKeepsOthers() }
+    func testClosedPageRejectsLateResult() async throws { try await AuthenticationLifecycleChecks.closedPageRejectsLateResult() }
+    func testNewerAttemptAndOtherBusinessAreIsolated() async throws { try await AuthenticationLifecycleChecks.newerAttemptAndOtherBusinessAreIsolated() }
+    func testLiveResultsDeliverOnce() async throws { try await AuthenticationLifecycleChecks.liveResultsDeliverOnce() }
 }
+#endif
+
+// These checks run unchanged in XCTest and the offline native executable.
+import Foundation
+
+@MainActor
+private enum AuthenticationLifecycleChecks {
+    struct Failure: Error { let message: String }
+    static func check(_ condition: @autoclosure () -> Bool, _ message: String) throws {
+        if !condition() { throw Failure(message: message) }
+    }
+
+    static func concurrentAndDuplicate() throws {
+        let queue = AuthenticationPendingCoordinator()
+        var retries: [String] = []
+        queue.enqueue(kind: .verification, accountID: "A", operationID: "one") { retries.append("one") }
+        let id = queue.current!.id
+        queue.enqueue(kind: .verification, accountID: "A", operationID: "two") { retries.append("two") }
+        queue.enqueue(kind: .verification, accountID: "A", operationID: "one") { retries.append("DUPLICATE") }
+        try check(queue.current!.id == id, "Parallel intent replaced the sheet")
+        try check(queue.succeed(sessionID: id, activeAccountID: "A"), "Expected success")
+        try check(retries.isEmpty, "Success must wait for actual onDismiss")
+        queue.dismissed(sessionID: id, activeAccountID: "A").forEach { $0() }
+        queue.dismissed(sessionID: id, activeAccountID: "A").forEach { $0() }
+        try check(Set(retries) == ["one", "two"] && retries.count == 2, "Lost or duplicated retry")
+    }
+
+    static func loginAndVerificationSerialize() throws {
+        let queue = AuthenticationPendingCoordinator()
+        var login = 0, verification = 0
+        queue.enqueue(kind: .login, accountID: nil, operationID: "login1") { login += 1 }
+        queue.enqueue(kind: .login, accountID: nil, operationID: "login2") { login += 1 }
+        let first = queue.current!.id
+        queue.enqueue(kind: .verification, accountID: "A", operationID: "verify") { verification += 1 }
+        try check(queue.current!.kind == .login, "Presented two competing authentication sheets")
+        queue.accountChanged(to: "A")
+        try check(queue.succeed(sessionID: first, activeAccountID: "A"), "Initial login must adopt signed-in account")
+        queue.dismissed(sessionID: first, activeAccountID: "A").forEach { $0() }
+        try check(login == 2 && verification == 0, "Initial login lost concurrent work")
+        let second = queue.current!.id
+        try check(!queue.succeed(sessionID: first, activeAccountID: "A"), "Old callback accepted by new sheet")
+        try check(queue.dismissed(sessionID: first, activeAccountID: "A").isEmpty, "Old dismissal consumed new sheet")
+        try check(queue.current!.id == second, "Old dismissal removed new session")
+        _ = queue.succeed(sessionID: second, activeAccountID: "A")
+        queue.dismissed(sessionID: second, activeAccountID: "A").forEach { $0() }
+        try check(verification == 1, "Next session lost its retry")
+    }
+
+    static func cancellationAndAccountSwitch() throws {
+        for cancelExplicitly in [false, true] {
+            let queue = AuthenticationPendingCoordinator()
+            var ran = false
+            queue.enqueue(kind: .verification, accountID: "A", operationID: "one") { ran = true }
+            let id = queue.current!.id
+            if cancelExplicitly { queue.cancel(sessionID: id) }
+            queue.dismissed(sessionID: id, activeAccountID: "A").forEach { $0() }
+            try check(!queue.succeed(sessionID: id, activeAccountID: "A") && !ran, "Cancelled sheet retried")
+        }
+        let queue = AuthenticationPendingCoordinator()
+        var ran = false
+        queue.enqueue(kind: .verification, accountID: "A", operationID: "one") { ran = true }
+        let id = queue.current!.id
+        queue.accountChanged(to: "B")
+        queue.accountChanged(to: "A")
+        try check(!queue.succeed(sessionID: id, activeAccountID: "A"), "A-B-A resurrected old intent")
+        queue.dismissed(sessionID: id, activeAccountID: "A").forEach { $0() }
+        try check(!ran, "Cross-account retry")
+        queue.enqueue(kind: .login, accountID: nil, operationID: "initial") { ran = true }
+        let login = queue.current!.id
+        _ = queue.succeed(sessionID: login, activeAccountID: "A")
+        queue.dismissed(sessionID: login, activeAccountID: "B").forEach { $0() }
+        try check(!ran, "Account changed between success and dismissal")
+    }
+
+    static func cancelOneIntentKeepsOthers() throws {
+        let queue = AuthenticationPendingCoordinator()
+        var ran: [Int] = []
+        queue.enqueue(kind: .verification, accountID: "A", operationID: 1) { ran.append(1) }
+        queue.enqueue(kind: .verification, accountID: "A", operationID: 2) { ran.append(2) }
+        queue.cancel(operationID: 1)
+        let id = queue.current!.id
+        _ = queue.succeed(sessionID: id, activeAccountID: "A")
+        queue.dismissed(sessionID: id, activeAccountID: "A").forEach { $0() }
+        try check(ran == [2], "Cancelling one download cancelled another")
+    }
+
+    /// Deliberately ignores Task cancellation, like a late service continuation.
+    final class ServiceStub {
+        var continuation: CheckedContinuation<Bool, Error>?
+        func request() async throws -> Bool {
+            try await withCheckedThrowingContinuation { continuation = $0 }
+        }
+        func started() async throws {
+            for _ in 0..<10000 {
+                if continuation != nil { return }
+                await Task.yield()
+            }
+            throw Failure(message: "Request did not start")
+        }
+        func finish(_ result: Result<Bool, Error>) {
+            continuation!.resume(with: result); continuation = nil
+        }
+    }
+
+    static func closedPageRejectsLateResult() async throws {
+        for result: Result<Bool, Error> in [.success(false), .success(true), .failure(Failure(message: "late error"))] {
+            let attempt = VerificationAttempt(), service = ServiceStub()
+            var delivered = false
+            let task = attempt.start(operation: { try await service.request() }) { _ in delivered = true }
+            try await service.started()
+            attempt.cancel()
+            service.finish(result)
+            await task.value
+            try check(!delivered, "Closed page delivered late success/error")
+        }
+        let attempt = VerificationAttempt()
+        var delivered = false
+        let task = attempt.start(operation: { false }) { _ in delivered = true }
+        attempt.cancel()
+        await task.value
+        try check(!delivered, "Cancellation before task start was ignored")
+    }
+
+    static func newerAttemptAndOtherBusinessAreIsolated() async throws {
+        let page = VerificationAttempt(), other = VerificationAttempt()
+        let oldService = ServiceStub(), newService = ServiceStub(), otherService = ServiceStub()
+        var oldResults = 0, newResults = 0, otherResults = 0
+        let old = page.start(operation: { try await oldService.request() }) { _ in oldResults += 1 }
+        try await oldService.started()
+        let new = page.start(operation: { try await newService.request() }) { _ in newResults += 1 }
+        let unrelated = other.start(operation: { try await otherService.request() }) { _ in otherResults += 1 }
+        try await newService.started(); try await otherService.started()
+        oldService.finish(.success(false)); await old.value
+        page.cancel() // The stale task must not clear the newer task's handle.
+        newService.finish(.success(false)); otherService.finish(.success(true))
+        await new.value; await unrelated.value
+        try check(oldResults == 0 && newResults == 0 && otherResults == 1, "Attempt cancellation escaped its owner")
+    }
+
+    static func liveResultsDeliverOnce() async throws {
+        for value in [false, true] {
+            let attempt = VerificationAttempt(), service = ServiceStub()
+            var results: [Bool] = []
+            let task = attempt.start(operation: { try await service.request() }) { result in
+                if case .success(let value) = result { results.append(value) }
+            }
+            try await service.started()
+            service.finish(.success(value)); await task.value
+            try check(results == [value], "Live verification result was lost or duplicated")
+        }
+    }
+}
+
+#if AUTHENTICATION_NATIVE_TEST
+@main
+private struct AuthenticationNativeTests {
+    @MainActor static func main() async throws {
+        try AuthenticationLifecycleChecks.concurrentAndDuplicate()
+        try AuthenticationLifecycleChecks.loginAndVerificationSerialize()
+        try AuthenticationLifecycleChecks.cancellationAndAccountSwitch()
+        try AuthenticationLifecycleChecks.cancelOneIntentKeepsOthers()
+        try await AuthenticationLifecycleChecks.closedPageRejectsLateResult()
+        try await AuthenticationLifecycleChecks.newerAttemptAndOtherBusinessAreIsolated()
+        try await AuthenticationLifecycleChecks.liveResultsDeliverOnce()
+        print("PASS: 7 production authentication lifecycle checks (offline continuation stubs)")
+    }
+}
+#endif

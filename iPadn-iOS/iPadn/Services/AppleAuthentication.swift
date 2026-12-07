@@ -293,3 +293,110 @@ enum AppleAuthentication {
         throw ToolError.message(AppText.text("Apple 登录暂时不可用，请稍后重试"))
     }
 }
+
+// MARK: - Authentication presentation lifecycle
+
+/// Keeps retries until the actual sheet dismissal, not a guessed animation delay.
+@MainActor
+final class AuthenticationPendingCoordinator {
+    enum Kind { case login, verification }
+    struct Session: Identifiable {
+        let id = UUID()
+        let kind: Kind
+        let accountID: String?
+    }
+    private struct Pending {
+        let session: Session
+        var retries: [AnyHashable: @MainActor () -> Void]
+        var authenticatedID: String?
+        var cancelled = false
+    }
+    private var pending: [Pending] = []
+    var current: Session? { pending.first?.session }
+
+    func contains(_ operationID: AnyHashable) -> Bool {
+        pending.contains { $0.retries[operationID] != nil }
+    }
+
+    func enqueue(kind: Kind, accountID: String?, operationID: AnyHashable,
+                 retry: @escaping @MainActor () -> Void) {
+        guard !contains(operationID) else { return }
+        if let index = pending.indices.first(where: {
+            pending[$0].session.kind == kind && pending[$0].session.accountID == accountID
+                && pending[$0].authenticatedID == nil && !pending[$0].cancelled
+        }) {
+            pending[index].retries[operationID] = retry
+        } else {
+            pending.append(Pending(session: Session(kind: kind, accountID: accountID), retries: [operationID: retry]))
+        }
+    }
+
+    func cancel(operationID: AnyHashable) {
+        for index in pending.indices { pending[index].retries.removeValue(forKey: operationID) }
+    }
+
+    func succeed(sessionID: UUID, activeAccountID: String?) -> Bool {
+        guard let first = pending.first, first.session.id == sessionID, !first.cancelled,
+              let activeAccountID,
+              first.session.accountID == nil || first.session.accountID == activeAccountID else { return false }
+        pending[0].authenticatedID = activeAccountID
+        return true
+    }
+
+    func cancel(sessionID: UUID) {
+        guard current?.id == sessionID else { return }
+        pending[0].cancelled = true
+        pending[0].retries.removeAll()
+    }
+
+    /// Bound-account work cannot migrate to another account. Initial sign-in work can.
+    func accountChanged(to accountID: String?) {
+        guard !pending.isEmpty else { return }
+        if let expected = pending[0].session.accountID, expected != accountID {
+            cancel(sessionID: pending[0].session.id)
+        }
+        pending = pending.enumerated().filter { index, item in
+            index == 0 || item.session.accountID == nil || item.session.accountID == accountID
+        }.map(\.element)
+    }
+
+    /// One-shot claim; cancellation (including an interactive swipe) never retries.
+    func dismissed(sessionID: UUID, activeAccountID: String?) -> [@MainActor () -> Void] {
+        guard current?.id == sessionID else { return [] }
+        let first = pending.removeFirst()
+        guard !first.cancelled, let authenticatedID = first.authenticatedID,
+              authenticatedID == activeAccountID else { return [] }
+        return Array(first.retries.values)
+    }
+}
+
+/// Owns only this page's request. Even services that ignore cancellation cannot
+/// deliver a stale result to a closed page or a newer attempt.
+@MainActor
+final class VerificationAttempt {
+    private var identity = UUID()
+    private var task: Task<Void, Never>?
+
+    @discardableResult
+    func start(operation: @escaping @MainActor () async throws -> Bool,
+               completion: @escaping @MainActor (Result<Bool, Error>) -> Void) -> Task<Void, Never> {
+        cancel()
+        let id = identity
+        let request = Task { @MainActor in
+            let result: Result<Bool, Error>
+            do { result = .success(try await operation()) }
+            catch { result = .failure(error) }
+            guard self.identity == id, !Task.isCancelled else { return }
+            self.task = nil
+            completion(result)
+        }
+        task = request
+        return request
+    }
+
+    func cancel() {
+        identity = UUID()
+        task?.cancel()
+        task = nil
+    }
+}

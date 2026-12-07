@@ -47,9 +47,7 @@ struct AppDetailView: View {
     @State private var versionsLoadID = UUID()
     @State private var showLogin = false
     @State private var reauthenticationID: String?
-    @State private var showVerification = false
-    @State private var retryVersionsAfterVerification = false
-    @State private var verifiedForRetry = false
+    @State private var versionAuthenticationID = UUID()
     @State private var showDescription = false
     @State private var collapsedDescriptionHeight: CGFloat = 0
     @State private var fullDescriptionHeight: CGFloat = 0
@@ -448,26 +446,11 @@ struct AppDetailView: View {
                 reauthenticationID = nil
             })
         }
-        .sheet(isPresented: $showVerification, onDismiss: {
-            guard verifiedForRetry else {
-                retryVersionsAfterVerification = false
-                return
-            }
-            verifiedForRetry = false
-            if retryVersionsAfterVerification {
-                retryVersionsAfterVerification = false
-                reloadID += 1
-            }
-        }) {
-            if let accountID = apple.activeID {
-                ExistingAccountVerificationView(accountID: accountID, onVerified: {
-                    verifiedForRetry = true
-                })
-                .environmentObject(store)
-                .environmentObject(apple)
-            }
+        .onDisappear {
+            dateQuery.cancel()
+            store.cancelAuthenticationOperation(versionAuthenticationID)
+            versionAuthenticationID = UUID()
         }
-        .onDisappear { dateQuery.cancel() }
         .task {
             // Getting the app needs the signing runtime; load it while the page is read.
             if apple.active != nil, store.settings.useSignerCache { store.signer.prewarm() }
@@ -1011,6 +994,8 @@ struct AppDetailView: View {
         // An earlier error stays until this attempt settles, instead of
         // disappearing and coming back.
         let loadID = UUID(); versionsLoadID = loadID
+        let requestedAccountID = apple.activeID
+        let authenticationID = versionAuthenticationID
         versionsLoading = true
         defer { if versionsLoadID == loadID { versionsLoading = false } }
         do {
@@ -1090,16 +1075,19 @@ struct AppDetailView: View {
             return true
         } catch is CancellationError { }
         catch AppleAuthError.reauthenticationRequired {
-            if !Task.isCancelled {
-                reauthenticationID = apple.activeID
-                retryVersionsAfterVerification = false
-                showLogin = true
+            if !Task.isCancelled, apple.activeID == requestedAccountID, versionAuthenticationID == authenticationID {
+                store.requestLogin(accountID: requestedAccountID, operationID: authenticationID) {
+                    guard versionAuthenticationID == authenticationID else { return }
+                    reloadID += 1
+                }
             }
         }
         catch AppleLoginError.verificationRequired {
-            if !Task.isCancelled {
-                retryVersionsAfterVerification = true
-                showVerification = true
+            if !Task.isCancelled, apple.activeID == requestedAccountID, versionAuthenticationID == authenticationID {
+                store.requestVerification(operationID: authenticationID, accountID: requestedAccountID) {
+                    guard versionAuthenticationID == authenticationID else { return }
+                    reloadID += 1
+                }
             }
         }
         catch {
@@ -1134,7 +1122,7 @@ struct AppDetailView: View {
     }
 
     private func loadMacInstallers() async {
-        guard store.settings.store.platform == .macOS else { return }
+        guard !store.isVisualPreview, store.settings.store.platform == .macOS else { return }
         macLoading = true
         macInstallers = []
         defer { macLoading = false }

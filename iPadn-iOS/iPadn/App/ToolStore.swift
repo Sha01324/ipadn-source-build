@@ -256,19 +256,24 @@ final class NoticeCenter: ObservableObject {
 @MainActor
 final class ToolStore: ObservableObject {
     let signer = SAPSigner()
-    let versions = VersionService()
-    let metadataStore = VersionMetadataStore()
+    lazy var versions = VersionService()
+    lazy var metadataStore = VersionMetadataStore()
     let downloads: DownloadManager
     let installation = InstallationService()
-    let packageFileRemovals = PackageFileRemovalStore.shared
+    let packageFileRemovals: PackageFileRemovalStore
     lazy var apple = AppleService(signer: signer)
+    private var configuresDownloads = true
+    private var settingsWriter: (Data) -> Void = { encoded in
+        LocalResources.defaults.set(encoded, forKey: LocalResources.settings)
+    }
     @Published var settings: ToolSettings {
         didSet {
             do {
                 let encoded = try JSONEncoder().encode(settings)
-                cacheWrites.async { LocalResources.defaults.set(encoded, forKey: LocalResources.settings) }
+                let write = settingsWriter
+                cacheWrites.async { write(encoded) }
             } catch { errorMessage = AppText.text("设置保存失败：\(error.localizedDescription)") }
-            downloads.configure(settings)
+            if configuresDownloads { downloads.configure(settings) }
             if oldValue.proMode != settings.proMode {
                 tabs.reconcile(with: tabOrder)
                 if !settings.proMode {
@@ -303,6 +308,25 @@ final class ToolStore: ObservableObject {
     func selectTab(_ id: TabID) {
         tabs.select(id, in: tabOrder)
     }
+    // Only explicit external searches replace the search stack; ordinary tab changes preserve it.
+    @Published private(set) var searchNavigationRevision = UUID()
+
+    func openExternalSearch(_ text: String) {
+        searchNavigationRevision = UUID()
+        selectTab(.search)
+        search(text)
+    }
+
+    func openAccountList() {
+        accountNav.reset()
+        selectTab(.accounts)
+    }
+
+    func openAccountReauthentication(_ accountID: String) {
+        accountNav.setRoutes([.reauthenticate(accountID)])
+        selectTab(.accounts)
+    }
+
     var tab: Int {
         get { tabs.selection }
         set {
@@ -386,18 +410,72 @@ final class ToolStore: ObservableObject {
         get { notices.infoMessage }
         set { notices.infoMessage = newValue }
     }
-    /// Apple wants the active account verified before an action can go on.
-    /// RootView shows the code page; `retry` runs once it is verified.
-    struct VerificationRequest: Identifiable {
-        let id = UUID()
-        let accountID: String
-        let retry: (@MainActor () -> Void)?
+    @Published var authenticationRequest: AuthenticationPendingCoordinator.Session?
+    private let authenticationPending = AuthenticationPendingCoordinator()
+
+    func requestVerification(operationID: AnyHashable = UUID(), accountID: String? = nil,
+                             retry: (@MainActor () -> Void)? = nil) {
+        guard let id = accountID ?? apple.activeID else { errorMessage = AppText.text("请先在「账号」中登录 Apple 账号"); return }
+        requestAuthentication(.verification, accountID: id, operationID: operationID, retry: retry)
     }
-    @Published var verificationRequest: VerificationRequest?
-    /// Opens the code page for the active account, then runs `retry`.
-    func requestVerification(retry: (@MainActor () -> Void)? = nil) {
-        guard let id = apple.activeID else { errorMessage = AppText.text("请先在「账号」中登录 Apple 账号"); return }
-        verificationRequest = VerificationRequest(accountID: id, retry: retry)
+
+    func requestLogin(accountID: String?, operationID: AnyHashable = UUID(),
+                      retry: (@MainActor () -> Void)? = nil) {
+        requestAuthentication(.login, accountID: accountID, operationID: operationID, retry: retry)
+    }
+
+    private func requestAuthentication(_ kind: AuthenticationPendingCoordinator.Kind, accountID: String?,
+                                       operationID: AnyHashable, retry: (@MainActor () -> Void)?) {
+        guard accountID == nil || accountID == apple.activeID else { return }
+        authenticationPending.enqueue(kind: kind, accountID: accountID, operationID: operationID, retry: retry ?? {})
+        // A nil binding can mean dismissal is still animating; never replace that session.
+        if authenticationRequest == nil, let current = authenticationPending.current,
+           !authenticationClosing {
+            authenticationRequest = current
+        }
+    }
+    private var authenticationClosing = false
+    private var authenticationPresentedID: UUID?
+
+    func authenticationSheetPresented(_ sessionID: UUID) {
+        guard authenticationPending.current?.id == sessionID else { return }
+        authenticationPresentedID = sessionID
+        if authenticationClosing { authenticationRequest = nil }
+    }
+
+    func authenticationSucceeded(_ sessionID: UUID) {
+        guard authenticationPending.succeed(sessionID: sessionID, activeAccountID: apple.activeID) else { return }
+        authenticationClosing = true
+        if authenticationPresentedID == sessionID { authenticationRequest = nil }
+    }
+
+    func cancelAuthentication(_ sessionID: UUID) {
+        guard authenticationPending.current?.id == sessionID else { return }
+        authenticationPending.cancel(sessionID: sessionID)
+        authenticationClosing = true
+        if authenticationPresentedID == sessionID { authenticationRequest = nil }
+    }
+
+    func authenticationPresentationClosed() {
+        guard !authenticationClosing, let id = authenticationPending.current?.id else { return }
+        cancelAuthentication(id)
+    }
+
+    func cancelAuthenticationOperation(_ operationID: AnyHashable) {
+        authenticationPending.cancel(operationID: operationID)
+    }
+
+    func authenticationSheetDismissed(_ sessionID: UUID) {
+        guard authenticationPending.current?.id == sessionID else { return }
+        let accountID = apple.activeID
+        let retries = authenticationPending.dismissed(sessionID: sessionID, activeAccountID: accountID)
+        authenticationPresentedID = nil
+        authenticationClosing = false
+        for retry in retries {
+            guard apple.activeID == accountID else { break }
+            retry()
+        }
+        authenticationRequest = authenticationPending.current
     }
     struct DownloadTargetKey: Hashable {
         let appID: String
@@ -411,15 +489,9 @@ final class ToolStore: ObservableObject {
             self.versionID = trimmed.isEmpty ? nil : trimmed
         }
     }
-    struct LoginPrompt: Identifiable {
-        let id = UUID()
-        let accountID: String?
-        let retry: (@MainActor () -> Void)?
-    }
     @Published private(set) var preparingDownloads: Set<DownloadTargetKey> = []
     @Published private(set) var resolvedLatestVersionIDs: [String: String] = [:]
     @Published var installingJob: DownloadJob?
-    @Published var loginPrompt: LoginPrompt?
     private var prepareTasks: [DownloadTargetKey: Task<Void, Never>] = [:]
     private var prepareTokens: [DownloadTargetKey: UUID] = [:]
     private var ownedRefreshTask: Task<Void, Never>?
@@ -442,7 +514,23 @@ final class ToolStore: ObservableObject {
     private var accountSyncTask: Task<Void, Never>?
     private var ownedArtworkAttempted = Set<String>()
 
+    #if DEBUG
+    /// Navigation XCTest only: no restored accounts, caches, shared observers or settings writes.
+    init(navigationTestSettings: ToolSettings) {
+        packageFileRemovals = PackageFileRemovalStore(
+            supportDirectory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
+            sweepOnInit: false)
+        downloads = DownloadManager(previewJobs: [])
+        settings = navigationTestSettings
+        settingsWriter = { _ in }
+        configuresDownloads = false
+        apple = AppleService(navigationTestSigner: signer)
+        prepareVisualPreview()
+    }
+    #endif
+
     init(downloadManager: DownloadManager? = nil) {
+        packageFileRemovals = .shared
         downloads = downloadManager ?? DownloadManager()
         if let data = LocalResources.defaults.data(forKey: LocalResources.settings),
            let saved = try? JSONDecoder().decode(ToolSettings.self, from: data) { settings = saved }
@@ -452,12 +540,20 @@ final class ToolStore: ObservableObject {
         }
         if ["https://api.scripting.fun/ipa-plist", "https://xiaobai.app/install"].contains(settings.plistServer) { settings.plistServer = "" }
         downloads.configure(settings)
+        // Keep normal launches' eager cache restoration; isolated navigation fixtures never touch these.
+        _ = versions
+        _ = metadataStore
         // Restore the decryption log once per process; runs that did not survive
         // the last launch are re-labelled "interrupted" there.
         DecryptRecordStore.shared.load()
         FairPlayDecryptor.cleanupStaleStaging()
         apple.$activeID.dropFirst().removeDuplicates().sink { [weak self] id in
             guard let self else { return }
+            self.authenticationPending.accountChanged(to: id)
+            if let expected = self.authenticationRequest?.accountID, expected != id,
+               let sessionID = self.authenticationRequest?.id {
+                self.cancelAuthentication(sessionID)
+            }
             self.ownedRevision = UUID()
             self.ownedError = nil
             self.owned = id.flatMap { self.ownedByAccount[$0] } ?? []
@@ -519,6 +615,17 @@ final class ToolStore: ObservableObject {
         if let text = text { searchText = text }
         let input = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !input.isEmpty else { clearSearch(); return }
+        #if DEBUG
+        if visualPreview {
+            searchTask?.cancel()
+            delistedVerifyTask?.cancel()
+            lastSearchTerm = input; hasSearched = true; searching = false; searchError = nil
+            localResults = []
+            results = PreviewData.apps.filter { $0.id == input || input.contains($0.id) || $0.name.localizedCaseInsensitiveContains(input) }
+                .map { var app = $0; app.iconURL = nil; return app }
+            return
+        }
+        #endif
         searchTask?.cancel()
         delistedVerifyTask?.cancel()
         if cacheLoading {
@@ -1918,6 +2025,7 @@ final class ToolStore: ObservableObject {
             keys.append(DownloadTargetKey(appID: appID, platform: platform, versionID: nil))
         }
         for key in keys {
+            authenticationPending.cancel(operationID: key)
             prepareTasks.removeValue(forKey: key)?.cancel()
             prepareTokens.removeValue(forKey: key)
             preparingDownloads.remove(key)
@@ -1984,15 +2092,15 @@ final class ToolStore: ObservableObject {
         versionID: String? = nil,
         marketingVersion: String? = nil,
         treatOutdatedCompletedAsIdle: Bool = true,
-        onEnqueued: (@MainActor () -> Void)? = nil,
-        onRequireVerification: (@MainActor () -> Void)? = nil,
-        onRequireReauthentication: (@MainActor (String?) -> Void)? = nil
+        onEnqueued: (@MainActor () -> Void)? = nil
     ) {
         let targetPlatform = platform ?? settings.store.platform
         if let versionID, !versionID.isEmpty, !versionID.allSatisfy({ $0.isASCII && $0.isNumber }) {
             errorMessage = AppText.text("版本 ID 只能包含数字")
             return
         }
+        let intentKey = DownloadTargetKey(appID: app.id, platform: targetPlatform, versionID: versionID)
+        if authenticationPending.contains(intentKey) { return }
         if isPreparingDownload(appID: app.id, platform: targetPlatform, versionID: versionID) {
             cancelDownloadPreparation(appID: app.id, platform: targetPlatform, versionID: versionID)
             return
@@ -2021,15 +2129,8 @@ final class ToolStore: ObservableObject {
                     let key = DownloadTargetKey(appID: app.id, platform: targetPlatform, versionID: versionID ?? job.resolvedExternalVersionID)
                     runDownloadPreparation(
                         key: key,
-                        onRequireVerification: onRequireVerification,
-                        onRequireReauthentication: onRequireReauthentication,
-                        retry: {
-                            self.triggerAppStoreAction(
-                                for: app, platform: targetPlatform, versionID: versionID,
-                                marketingVersion: marketingVersion,
-                                treatOutdatedCompletedAsIdle: treatOutdatedCompletedAsIdle,
-                                onEnqueued: onEnqueued
-                            )
+                        isStillValid: {
+                            self.downloads.jobs.contains { $0.id == job.id && $0.status == .failed }
                         },
                         operation: {
                             try await SAPSigner.$userInitiated.withValue(true) {
@@ -2045,29 +2146,14 @@ final class ToolStore: ObservableObject {
                 }
             }
         }
-        let retryAction: @MainActor () -> Void = {
-            self.triggerAppStoreAction(
-                for: app, platform: targetPlatform, versionID: versionID,
-                marketingVersion: marketingVersion,
-                treatOutdatedCompletedAsIdle: treatOutdatedCompletedAsIdle,
-                onEnqueued: onEnqueued
-            )
-        }
-        guard apple.active != nil else {
-            if let onRequireReauthentication {
-                onRequireReauthentication(nil)
-            } else {
-                loginPrompt = LoginPrompt(accountID: nil, retry: retryAction)
-            }
-            return
-        }
         let targetVersionID = versionID?.isEmpty == true ? nil : versionID
         let key = DownloadTargetKey(appID: app.id, platform: targetPlatform, versionID: targetVersionID)
         runDownloadPreparation(
             key: key,
-            onRequireVerification: onRequireVerification,
-            onRequireReauthentication: onRequireReauthentication,
-            retry: retryAction,
+            isStillValid: {
+                self.matchingDownloadJob(for: app, platform: targetPlatform, versionID: targetVersionID,
+                    treatOutdatedCompletedAsIdle: treatOutdatedCompletedAsIdle) == nil
+            },
             operation: {
                 if targetPlatform.supportsIPA {
                     try await self.startDownload(app: app, versionID: targetVersionID, marketingVersion: marketingVersion,
@@ -2088,12 +2174,19 @@ final class ToolStore: ObservableObject {
 
     private func runDownloadPreparation(
         key: DownloadTargetKey,
-        onRequireVerification: (@MainActor () -> Void)?,
-        onRequireReauthentication: (@MainActor (String?) -> Void)?,
-        retry: @escaping @MainActor () -> Void,
+        isStillValid: @escaping @MainActor () -> Bool,
         operation: @escaping @MainActor () async throws -> Void
     ) {
-        guard prepareTasks[key] == nil else { return }
+        // A continuation is not another user tap: never toggle/pause a live job.
+        guard prepareTasks[key] == nil, isStillValid() else { return }
+        let accountID = apple.activeID
+        let retry: @MainActor () -> Void = { [weak self] in
+            self?.runDownloadPreparation(key: key, isStillValid: isStillValid, operation: operation)
+        }
+        guard apple.active != nil else {
+            requestLogin(accountID: nil, operationID: key, retry: retry)
+            return
+        }
         let token = UUID()
         prepareTokens[key] = token
         preparingDownloads.insert(key)
@@ -2106,25 +2199,28 @@ final class ToolStore: ObservableObject {
                 }
             }
             do {
+                try Task.checkCancellation()
                 try await operation()
             } catch AppleLoginError.verificationRequired {
-                if let onRequireVerification { onRequireVerification() }
-                else { requestVerification(retry: retry) }
+                guard !Task.isCancelled, prepareTokens[key] == token, apple.activeID == accountID else { return }
+                requestVerification(operationID: key, accountID: accountID, retry: retry)
             } catch AppleAuthError.reauthenticationRequired {
-                if let onRequireReauthentication { onRequireReauthentication(apple.activeID) }
-                else { loginPrompt = LoginPrompt(accountID: apple.activeID, retry: retry) }
+                guard !Task.isCancelled, prepareTokens[key] == token, apple.activeID == accountID else { return }
+                requestLogin(accountID: accountID, operationID: key, retry: retry)
             } catch is CancellationError { }
             catch let regionError as AppleStorefrontDownloadError {
+                guard !Task.isCancelled, prepareTokens[key] == token else { return }
                 presentStorefrontDownloadError(regionError, retry: retry)
             }
             catch {
+                guard !Task.isCancelled, prepareTokens[key] == token else { return }
                 errorAction = nil
                 errorMessage = error.localizedDescription
             }
         }
     }
 
-    private func presentStorefrontDownloadError(_ error: AppleStorefrontDownloadError, retry: @escaping @MainActor () -> Void) {
+    func presentStorefrontDownloadError(_ error: AppleStorefrontDownloadError, retry: @escaping @MainActor () -> Void) {
         if let targetCountry = error.targetCountry?.uppercased(),
            let matching = apple.accounts.first(where: {
                $0.id != apple.activeID && $0.hasValidSession &&
@@ -2147,7 +2243,7 @@ final class ToolStore: ObservableObject {
             return
         }
         errorAction = ErrorAction(title: AppText.text("切换账号")) {
-            self.selectTab(.accounts)
+            self.openAccountList()
         }
         errorMessage = error.localizedDescription
     }
@@ -2434,11 +2530,29 @@ final class ToolStore: ObservableObject {
     /// Adds the latest version of several apps, one at a time. A problem
     /// that would repeat for every app (sign-in, the queue limit) stops the
     /// batch; anything else is reported per app.
-    func startDownloads(_ apps: [StoreApp], progress: @escaping (Int) -> Void) async -> (added: Int, failures: [String]) {
+    func startDownloads(_ apps: [StoreApp], authenticationID: UUID = UUID(), progress: @escaping (Int) -> Void) async -> (added: Int, failures: [String]) {
+        let accountID = apple.activeID
+        func continueAfterAuthentication(from index: Int, kind: AuthenticationPendingCoordinator.Kind) {
+            let remaining = Array(apps[index...])
+            let retry: @MainActor () -> Void = { [weak self] in
+                Task { @MainActor in
+                    guard let self, self.apple.activeID == accountID else { return }
+                    let result = await self.startDownloads(remaining, authenticationID: authenticationID) { _ in }
+                    if result.added > 0 { self.infoMessage = AppText.text("已添加 \(result.added) 个下载任务") }
+                    if !result.failures.isEmpty { self.errorMessage = result.failures.joined(separator: "\n") }
+                }
+            }
+            switch kind {
+            case .verification:
+                requestVerification(operationID: authenticationID, accountID: accountID, retry: retry)
+            case .login:
+                requestLogin(accountID: accountID, operationID: authenticationID, retry: retry)
+            }
+        }
         var added = 0
         var failures: [String] = []
         for (index, app) in apps.enumerated() {
-            if Task.isCancelled { break }
+            if Task.isCancelled || apple.activeID != accountID { break }
             do {
                 if settings.store.platform == .macOS {
                     let offer = try await apple.macPackageOffer(app, useCache: settings.useSignerCache)
@@ -2452,16 +2566,12 @@ final class ToolStore: ObservableObject {
                 }
                 added += 1
             } catch AppleLoginError.verificationRequired {
-                // Verify, then carry on with this app and the rest.
-                let remaining = Array(apps[index...])
-                requestVerification { [weak self] in
-                    Task { @MainActor in
-                        guard let self else { return }
-                        let result = await self.startDownloads(remaining) { _ in }
-                        if result.added > 0 { self.infoMessage = AppText.text("已添加 \(result.added) 个下载任务") }
-                        if !result.failures.isEmpty { self.errorMessage = result.failures.joined(separator: "\n") }
-                    }
-                }
+                guard !Task.isCancelled, apple.activeID == accountID else { break }
+                continueAfterAuthentication(from: index, kind: .verification)
+                break
+            } catch AppleAuthError.reauthenticationRequired {
+                guard !Task.isCancelled, apple.activeID == accountID else { break }
+                continueAfterAuthentication(from: index, kind: .login)
                 break
             } catch let error where error is AppleAuthError || error is AppleLoginError {
                 failures.append(AppText.text("Apple 账号登录已失效，请在「账号」中重新登录后再试。"))
@@ -2505,6 +2615,7 @@ final class ToolStore: ObservableObject {
     }
 
     func cancelOwnedRefresh() {
+        if let id = apple.activeID { authenticationPending.cancel(operationID: "owned-" + id) }
         ownedRefreshTask?.cancel()
         ownedRefreshTask = nil
         ownedRefreshToken = UUID()
@@ -2651,8 +2762,11 @@ final class ToolStore: ObservableObject {
         } catch AppleLoginError.verificationRequired {
             guard ownedRefreshToken == token, apple.activeID == id else { return }
             if fullHistory {
-                requestVerification { [weak self] in
-                    Task { await self?.refreshOwned(fullHistory: true) }
+                requestVerification(operationID: "owned-" + id, accountID: id) { [weak self] in
+                    Task { @MainActor in
+                        guard let self, self.apple.activeID == id else { return }
+                        await self.refreshOwned(fullHistory: true)
+                    }
                 }
             } else if let dmapError {
                 ownedError = dmapError.localizedDescription
@@ -2802,7 +2916,7 @@ final class ToolStore: ObservableObject {
                 if items.contains(where: { $0.name == "check" && $0.value == "updates" }) {
                     Task { await checkForUpdates(force: true) }
                 }
-            } else if let id = items.first(where: { $0.name == "id" })?.value { selectTab(.search); search(id) }
+            } else if let id = items.first(where: { $0.name == "id" })?.value { openExternalSearch(id) }
             else if let address = items.first(where: { $0.name == "url" })?.value {
                 let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard let download = URL(string: trimmed),
@@ -2815,7 +2929,7 @@ final class ToolStore: ObservableObject {
                 }
                 externalDownloadPrompt = ExternalDownloadPrompt(url: download)
             }
-        } else if url.host == "apps.apple.com" { selectTab(.search); search(url.absoluteString) }
+        } else if url.host == "apps.apple.com" { openExternalSearch(url.absoluteString) }
     }
 
     /// Writes settings, followed apps with their price records, kept

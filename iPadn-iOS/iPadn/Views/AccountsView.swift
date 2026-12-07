@@ -422,6 +422,7 @@ struct ExistingAccountVerificationView: View {
     @State private var busy = false
     @State private var issue: String?
     @State private var sent = false
+    @State private var attempt = VerificationAttempt()
 
     var body: some View {
         NavigationStack {
@@ -433,10 +434,13 @@ struct ExistingAccountVerificationView: View {
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .navigationTitle("").navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() }.disabled(busy) }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { attempt.cancel(); busy = false; dismiss() }
+                }
             }
             .task { requestCode() }
         }
+        .onDisappear { attempt.cancel(); busy = false }
     }
 
     /// Makes Apple send the code this page asks for. If Apple signs in without
@@ -444,13 +448,16 @@ struct ExistingAccountVerificationView: View {
     private func requestCode() {
         guard !busy else { return }
         busy = true; issue = nil; sent = false
-        Task {
-            defer { busy = false }
-            do {
-                if try await apple.requestVerificationCode(expectedID: accountID, useCache: store.settings.useSignerCache) {
-                    sent = true
-                } else if let last = Self.lastSilentSignIn, Date().timeIntervalSince(last) < 60 {
-                    // Signed in, yet the store still wants verification: only a code helps.
+        attempt.start(operation: {
+            try await apple.requestVerificationCode(expectedID: accountID, useCache: store.settings.useSignerCache)
+        }) { result in
+            busy = false
+            guard apple.activeID == accountID else { return }
+            switch result {
+            case .success(true):
+                sent = true
+            case .success(false):
+                if let last = Self.lastSilentSignIn, Date().timeIntervalSince(last) < 60 {
                     Self.lastSilentSignIn = nil
                     sent = true
                     issue = AppText.text("Apple 仍要求验证此账号。请在登录了该账户的设备上打开「设置 › [你的姓名] › 登录与安全 › 获取验证码」，输入显示的验证码。")
@@ -458,10 +465,9 @@ struct ExistingAccountVerificationView: View {
                     Self.lastSilentSignIn = Date()
                     UX.success(); onVerified(); dismiss()
                 }
-            } catch is CancellationError {
-                issue = AppText.text("请求已取消，可以点按「重新发送验证码」"); sent = true
-            } catch {
-                issue = error.localizedDescription; sent = true
+            case .failure(let error):
+                issue = error is CancellationError ? AppText.text("请求已取消，可以点按「重新发送验证码」") : error.localizedDescription
+                sent = true
             }
         }
     }
@@ -469,17 +475,19 @@ struct ExistingAccountVerificationView: View {
     private func verify() {
         guard !busy, code.count == 6 else { return }
         busy = true; issue = nil
-        Task {
-            defer { busy = false }
-            do {
-                try await apple.verifyCurrentAccount(code: code, expectedID: accountID, useCache: store.settings.useSignerCache)
+        attempt.start(operation: {
+            try await apple.verifyCurrentAccount(code: code, expectedID: accountID, useCache: store.settings.useSignerCache)
+            return false
+        }) { result in
+            busy = false
+            guard apple.activeID == accountID else { return }
+            switch result {
+            case .success:
                 code = ""; UX.success()
                 onVerified()
                 dismiss()
-            } catch is CancellationError {
-                issue = AppText.text("验证已取消，请重试")
-            } catch {
-                issue = error.localizedDescription
+            case .failure(let error):
+                issue = error is CancellationError ? AppText.text("验证已取消，请重试") : error.localizedDescription
                 code = ""
             }
         }

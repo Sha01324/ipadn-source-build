@@ -3094,6 +3094,113 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(store.tabs.selection, 1)
     }
 
+    #if DEBUG
+    @MainActor
+    func testExternalSearchURLsResetOnlySearchStackAndPublishFixtureB() {
+        let store = ToolStore(navigationTestSettings: ToolSettings())
+        store.accountNav.setRoutes([.settings(.root), .settings(.maintenance)])
+        let accountRoutes = store.accountNav.routes
+        let original = store.searchNavigationRevision
+        store.selectTab(.accounts)
+        store.selectTab(.search)
+        store.handleURL(URL(string: "ipadn://open?tab=search")!)
+        store.search("Netflix")
+        XCTAssertEqual(store.searchNavigationRevision, original, "Tab selection and in-page searches preserve the stack")
+
+        for url in ["ipadn://search?id=1232780281", "https://apps.apple.com/us/app/notion/id1232780281",
+                    "ipadn://search?id=1232780281"] {
+            let before = store.searchNavigationRevision
+            store.handleURL(URL(string: url)!)
+            XCTAssertNotEqual(store.searchNavigationRevision, before, "Even a repeated external search on the selected tab returns to results")
+            XCTAssertEqual(store.tabs.id, .search)
+            XCTAssertEqual(store.results.map(\.id), ["1232780281"])
+            XCTAssertFalse(store.searching)
+            XCTAssertEqual(store.accountNav.routes, accountRoutes, "Search must not clear another tab's path")
+        }
+    }
+
+    @MainActor
+    func testSearchAppIntentPerformUsesExternalSearchRoute() async throws {
+        let store = ToolStore(navigationTestSettings: ToolSettings())
+        let previousStore = AppContainer.navigationTestStore
+        AppContainer.navigationTestStore = store
+        defer { AppContainer.navigationTestStore = previousStore }
+        XCTAssertTrue(AppContainer.shared === store)
+        store.selectTab(.accounts)
+        let before = store.searchNavigationRevision
+        var intent = SearchAppIntent()
+        intent.query = "1232780281"
+        _ = try await intent.perform()
+        XCTAssertNotEqual(store.searchNavigationRevision, before)
+        XCTAssertEqual(store.tabs.id, .search)
+        XCTAssertEqual(store.results.map(\.id), ["1232780281"])
+        XCTAssertEqual(store.lastSearchTerm, intent.query)
+        let after = store.searchNavigationRevision
+        store.selectTab(.accounts)
+        store.selectTab(.search)
+        XCTAssertEqual(store.searchNavigationRevision, after)
+
+        intent.query = " "
+        do {
+            _ = try await intent.perform()
+            XCTFail("Invalid intent input must still be rejected before navigation")
+        } catch { }
+        XCTAssertEqual(store.searchNavigationRevision, after)
+    }
+
+    @MainActor
+    func testStorefrontSwitchAccountActionOpensListWithoutChangingActiveAccount() {
+        let store = ToolStore(navigationTestSettings: ToolSettings())
+        store.apple.prepareAccountPreview(expiredSecondAccount: true)
+        let activeID = store.apple.activeID
+        var retries = 0
+        for proMode in [false, true] {
+            store.settings.proMode = proMode
+            store.accountNav.setRoutes([.settings(.root), .settings(.maintenance)])
+            store.selectTab(.search)
+            store.presentStorefrontDownloadError(AppleStorefrontDownloadError(
+                reason: .accountRegionMismatch(accountRegion: "US", storeRegion: "CN"),
+                targetCountry: "CN"), retry: { retries += 1 })
+            XCTAssertNotNil(store.errorMessage)
+            XCTAssertEqual(store.errorAction?.title, AppText.text("切换账号"))
+            let action = store.errorAction
+            store.clearError()
+            action?.perform()
+            XCTAssertEqual(store.tabs.id, .accounts)
+            XCTAssertTrue(store.accountNav.path.isEmpty)
+            XCTAssertTrue(store.accountNav.routes.isEmpty)
+            XCTAssertEqual(store.apple.activeID, activeID)
+        }
+        XCTAssertEqual(retries, 0, "Opening the account list must not retry a download")
+    }
+
+    @MainActor
+    func testNamedReauthenticationReplacesOldAccountPathButOrdinaryTabsPreserveIt() throws {
+        let store = ToolStore(navigationTestSettings: ToolSettings())
+        store.apple.prepareAccountPreview(expiredSecondAccount: true)
+        let activeID = store.apple.activeID
+        let target = try XCTUnwrap(store.apple.accounts.first { $0.needsReauthentication })
+        XCTAssertNotEqual(target.id, activeID)
+        for proMode in [false, true] {
+            store.settings.proMode = proMode
+            let oldRoutes: [AccountRoute] = [.settings(.root), .settings(.maintenance)]
+            store.accountNav.setRoutes(oldRoutes)
+            store.selectTab(.search)
+            store.selectTab(.accounts)
+            XCTAssertEqual(store.accountNav.routes, oldRoutes)
+            store.selectTab(.search)
+            store.openAccountReauthentication(target.id)
+            XCTAssertEqual(store.tabs.id, .accounts)
+            XCTAssertEqual(store.accountNav.routes, [.reauthenticate(target.id)])
+            XCTAssertEqual(store.accountNav.path.count, 1)
+            XCTAssertEqual(store.apple.activeID, activeID)
+            store.selectTab(.search)
+            store.selectTab(.accounts)
+            XCTAssertEqual(store.accountNav.routes, [.reauthenticate(target.id)])
+        }
+    }
+    #endif
+
     @MainActor
     func testExternalDownloadURLSchemeRequiresConfirmationAndBlocksLoopback() {
         let manager = DownloadManager(previewJobs: [])

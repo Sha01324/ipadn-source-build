@@ -6,7 +6,17 @@ import TestFlightKit
 
 @MainActor
 enum AppContainer {
-    static let shared: ToolStore = {
+    #if DEBUG
+    /// Set and restore on MainActor around the real AppIntent entry point.
+    static var navigationTestStore: ToolStore?
+    #endif
+    static var shared: ToolStore {
+        #if DEBUG
+        if let store = navigationTestStore { return store }
+        #endif
+        return live
+    }
+    private static let live: ToolStore = {
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--visual-preview") {
             let apps = PreviewData.apps
@@ -43,6 +53,13 @@ enum AppContainer {
             store.settings.appearance = ProcessInfo.processInfo.arguments.contains("--dark") ? "dark" : "light"
             if ProcessInfo.processInfo.arguments.contains("--downloads") { store.selectTab(.downloads) }
             if ProcessInfo.processInfo.arguments.contains("--accounts") { store.prepareAccountPreview(); store.selectTab(.accounts) }
+            if ProcessInfo.processInfo.arguments.contains("--navigation-preview") {
+                store.settings.store = StoreContext()
+                store.apple.prepareAccountPreview(expiredSecondAccount: true)
+                store.settings.showAppReviews = false
+                store.settings.showAppScreenshots = false
+                store.settings.proMode = ProcessInfo.processInfo.arguments.contains("--navigation-pro")
+            }
             if ProcessInfo.processInfo.arguments.contains("--purchased") { store.prepareAccountPreview(); store.selectTab(.purchased) }
             if ProcessInfo.processInfo.arguments.contains("--archive") { store.prepareArchivePreview() }
             if ProcessInfo.processInfo.arguments.contains("--notice-preview") { store.infoMessage = "已复制到剪贴板" }
@@ -232,6 +249,7 @@ enum PreviewData {
             app.description = "This app helps you organize your notes and keep your documents in one place. You can search your files and share them with your team."
             app.iconURL = nil
         }
+        if ProcessInfo.processInfo.arguments.contains("--navigation-preview") { app.iconURL = nil }
         return app
     }
     /// Device verification only: actual bytes and durable saves, exclusively
@@ -280,6 +298,29 @@ private struct PreviewScreen: View {
                 .preferredColorScheme(store.settings.appearance == "dark" ? .dark : .light) }
             else if args.contains("--installed") { NavigationStack { InstalledAppsView() } }
             else { RootView() }
+        }
+        .safeAreaInset(edge: .top) {
+            if args.contains("--navigation-preview") {
+                HStack {
+                    Button("URL B") {
+                        store.handleURL(URL(string: "ipadn://search?id=1232780281")!)
+                    }.accessibilityIdentifier("navigation.url")
+                    Button("Intent B") {
+                        Task { @MainActor in
+                            var intent = SearchAppIntent()
+                            intent.query = "1232780281"
+                            _ = try? await intent.perform()
+                        }
+                    }.accessibilityIdentifier("navigation.intent")
+                    Button("账号错误") {
+                        store.presentStorefrontDownloadError(AppleStorefrontDownloadError(
+                            reason: .accountRegionMismatch(accountRegion: "US", storeRegion: "CN"),
+                            targetCountry: "CN"), retry: {})
+                    }.accessibilityIdentifier("navigation.account-error")
+                    Button("搜索") { store.selectTab(.search) }.accessibilityIdentifier("navigation.search")
+                    Button("账号") { store.selectTab(.accounts) }.accessibilityIdentifier("navigation.accounts")
+                }.font(.caption).buttonStyle(.bordered)
+            }
         }
         .environment(\.dynamicTypeSize, args.contains("--largest-text") ? .accessibility5 : args.contains("--large-text") ? .accessibility2 : .large)
     }

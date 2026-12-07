@@ -103,6 +103,7 @@ struct SearchView: View {
                 )
             }
         }
+        .accessibilityIdentifier("search.result." + app.id)
         .contextMenu {
             Button(store.isFavorite(app) ? "取消关注" : "关注", systemImage: store.isFavorite(app) ? "bell.slash" : "bell") {
                 store.toggleFavorite(app); UX.feedback()
@@ -238,7 +239,7 @@ struct AccountMenuButton: View {
                     ForEach(apple.accounts) { account in
                         Button {
                             if account.needsReauthentication {
-                                store.selectTab(.accounts)
+                                store.openAccountReauthentication(account.id)
                                 UX.feedback()
                             } else {
                                 apple.select(account.id)
