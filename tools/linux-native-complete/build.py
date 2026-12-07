@@ -14,6 +14,23 @@ sdkrepo=W/'sdk'; run('git','clone','--filter=blob:none','--no-checkout','https:/
 run('git','-C',sdkrepo,'sparse-checkout','set','iPhoneOS27.1.sdk');run('git','-C',sdkrepo,'checkout','--detach',SDKCOMMIT)
 assert subprocess.check_output(['git','-C',str(sdkrepo),'rev-parse','HEAD'],text=True).strip()==SDKCOMMIT
 SDK=sdkrepo/'iPhoneOS27.1.sdk'; assert sha(SDK/'SDKSettings.json')=='569805cc3f63c4b414a7dcc2766d9ff780caba748a5526ee6b785a56a7a0417d'
+# Only text target declarations are normalized; preserve before/after hashes.
+import re
+sdkfiles={}
+for f in sorted(SDK.rglob('*')):
+ if f.is_file() and not f.is_symlink():sdkfiles[str(f.relative_to(SDK))]=sha(f)
+(OUT/'sdk-original-files.json').write_text(json.dumps(sdkfiles,sort_keys=True))
+patches={}
+for f in SDK.rglob('*.tbd'):
+ text=f.read_text(); old=text
+ def target(m):
+  items=[x.strip() for x in m.group(2).split(',') if 'arm64e.x1' not in x]
+  if 'arm64e-ios' in items and 'arm64-ios' not in items:items.insert(0,'arm64-ios')
+  return m.group(1)+'[ '+', '.join(items)+' ]'
+ text=re.sub(r'^(\s*(?:-\s*)?targets:\s*)\[(.*)\]$',target,text,flags=re.M)
+ if text!=old:
+  before=sha(f);f.write_text(text);patches[str(f.relative_to(SDK))]={'before':before,'after':sha(f)}
+(OUT/'sdk-tbd-normalization.json').write_text(json.dumps(patches,indent=2))
 # A real Darwin cross toolchain, never an xcrun/Xcode impersonator.
 TC=W/'ios.cmake'; TC.write_text('''set(CMAKE_SYSTEM_NAME iOS)
 set(CMAKE_SYSTEM_PROCESSOR arm64)
@@ -32,6 +49,9 @@ set(CMAKE_C_ARCHIVE_CREATE "<CMAKE_AR> qc <TARGET> <LINK_FLAGS> <OBJECTS>")
 set(CMAKE_CXX_ARCHIVE_CREATE "<CMAKE_AR> qc <TARGET> <LINK_FLAGS> <OBJECTS>")
 set(CMAKE_C_ARCHIVE_FINISH "<CMAKE_RANLIB> <TARGET>")
 set(CMAKE_CXX_ARCHIVE_FINISH "<CMAKE_RANLIB> <TARGET>")
+set(CMAKE_EXE_LINKER_FLAGS_INIT "-fuse-ld=lld")
+set(CMAKE_SHARED_LINKER_FLAGS_INIT "-fuse-ld=lld")
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
 set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
 set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY BOTH)
@@ -81,10 +101,10 @@ if kind=='appleauth':
 else:
  uc=W/'unicorn'; ip=W/'ipatool'; clone('https://github.com/Naville/unicorn.git','53471ef9cf480fab094bf13db3e5d2f9e2c30dc5',uc);clone('https://github.com/majd/ipatool.git','4484b55d366e177ae6c89758c61588712c572fad',ip)
  run('patch','-d',ip,'-p1','-i',SRC/'scripts/ipatool-guest-timeout.patch')
- b=cmake('unicorn',uc,['-DUNICORN_ARCH=x86','-DUNICORN_INTERPRETER=ON','-DUNICORN_BUILD_TESTS=OFF','-DUNICORN_INSTALL=OFF'],False)
+ b=cmake('unicorn',uc,['-DUNICORN_ARCH=x86','-DUNICORN_INTERPRETER=ON','-DUNICORN_BUILD_TESTS=OFF','-DUNICORN_INSTALL=OFF',f'-Dlib_tool={shutil.which("llvm-libtool-darwin")}'],False)
  assert 'UNICORN_INTERPRETER:BOOL=ON' in (b/'CMakeCache.txt').read_text();shutil.copyfile(b/'libunicorn.a',OUT/'libunicorn.a')
  tool=ip/'tools/ipadn-macpkg';tool.mkdir(parents=True);shutil.copyfile(SRC/'MacPKGBridge/bridge.go',tool/'bridge.go')
- env=os.environ.copy();env.update({'GOOS':'ios','GOARCH':'arm64','CGO_ENABLED':'1','CC':'clang','CXX':'clang++','SDKROOT':str(SDK),'IPHONEOS_DEPLOYMENT_TARGET':'16.0','CGO_CFLAGS':f'-target arm64-apple-ios16.0 -isysroot {SDK}','CGO_LDFLAGS':f'-target arm64-apple-ios16.0 -isysroot {SDK}'})
+ env=os.environ.copy();env.update({'GOOS':'ios','GOARCH':'arm64','CGO_ENABLED':'1','CC':'clang','CXX':'clang++','SDKROOT':str(SDK),'IPHONEOS_DEPLOYMENT_TARGET':'16.0','CGO_CFLAGS':f'-target arm64-apple-ios16.0 -isysroot {SDK}','CGO_LDFLAGS':f'-target arm64-apple-ios16.0 -isysroot {SDK} -fuse-ld=lld'})
  run('go','build','-trimpath','-buildmode=c-archive','-o',OUT/'libiPadnMacPKG.a','./tools/ipadn-macpkg',cwd=ip,env=env)
  for name in ['go.mod','go.sum']:shutil.copyfile(ip/name,OUT/name)
  shutil.copyfile(uc/'COPYING',OUT/'Unicorn-GPL-2.0.txt');shutil.copyfile(ip/'LICENSE',OUT/'ipatool-MIT.txt')
