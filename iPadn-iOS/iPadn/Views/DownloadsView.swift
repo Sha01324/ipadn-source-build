@@ -300,7 +300,7 @@ struct DownloadsView: View {
                 .onAppear { presentedShareURL = file.url }
         }
         .sheet(item: $inspecting, onDismiss: flushPackageNavigation) { item in
-            NavigationStack {
+            PackageNavigationStack {
                 if let job = manager.jobs.first(where: { $0.id == item.id }) {
                     Form {
                         Section { AppRow(app: packageDisplayApp(job)); TaskStatusPill(status: job.status) }
@@ -389,7 +389,7 @@ struct DownloadsView: View {
             }
         }
         .sheet(item: $downloadedDecrypt) { target in
-            NavigationStack {
+            PackageNavigationStack {
                 DownloadedIPADecryptView(file: target.file, job: target.job, displayName: target.name)
                     .toolbar { ToolbarItem(placement: .confirmationAction) {
                         Button("完成") { downloadedDecrypt = nil }
@@ -1082,7 +1082,7 @@ struct DownloadsView: View {
 
     private func tfTaskDetailSheet(_ item: TFProductItem) -> some View {
         let record = packages.attempts(url: item.fileURL).first
-        return NavigationStack {
+        return PackageNavigationStack {
             Form {
                 Section {
                     HStack(spacing: 14) {
@@ -1778,8 +1778,7 @@ private struct DownloadedIPADecryptView: View {
     @ObservedObject private var records = DecryptRecordStore.shared
     @State private var reason: String?
     @State private var deviceReason: String?
-    @State private var openedRecord: UUID?
-    @State private var showingRecord = false
+    @Environment(\.packageNavigation) private var navigation
 
     private var detection: IPADetection? { ui.detections[file] }
     private var latest: DecryptRecord? { ui.attempts(url: file, jobID: job?.id).first }
@@ -1819,9 +1818,7 @@ private struct DownloadedIPADecryptView: View {
                 Section("最近处理") {
                     Label(DecryptOutcomeStyle(latest).title, systemImage: DecryptOutcomeStyle(latest).symbol)
                         .foregroundStyle(DecryptOutcomeStyle(latest).color)
-                    NavigationLink {
-                        DecryptDetailView(recordID: latest.id, retry: start)
-                    } label: {
+                    NavigationLink(value: PackageRoute.record(latest.id)) {
                         Label(latest.state == .running ? "查看解密进度" : "查看处理结果", systemImage: "lock.open")
                     }
                 }
@@ -1847,25 +1844,12 @@ private struct DownloadedIPADecryptView: View {
         .compatibleOnChange(of: service.phase) { phase in
             if phase != .running { ui.markFilesChanged(); ui.captureOutputIdentity() }
         }
-        .navigationDestination(isPresented: $showingRecord) {
-            if let openedRecord { DecryptDetailView(recordID: openedRecord, retry: start) }
-        }
-        .navigationDestination(for: PackageRoute.self) { route in
-            switch route {
-            case .record(let id): DecryptDetailView(recordID: id, retry: start)
-            case .log(let id): DecryptLogView(recordID: id)
-            case .help: DecryptHelpView()
-            case .source(let id): PackageSourceDetailView(jobID: id)
-            case .file(let url), .unlinked(let url): PackageSourceDetailView(file: url)
-            default: DecryptHelpView()
-            }
-        }
     }
 
     private func start() {
         reason = nil
         switch ui.startDownloadedDecrypt(url: file, displayName: displayName, job: job) {
-        case .started(let id): openedRecord = id; showingRecord = true
+        case .started(let id): navigation.push(.record(id))
         case .unavailable(let message): reason = message
         }
     }

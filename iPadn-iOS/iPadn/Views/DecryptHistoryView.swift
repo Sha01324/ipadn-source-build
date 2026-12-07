@@ -6,6 +6,7 @@ struct DecryptHistoryView: View {
     @ObservedObject private var ui = FairPlayPresentation.shared
     @EnvironmentObject private var manager: DownloadManager
     @EnvironmentObject private var store: ToolStore
+    @Environment(\.packageNavigation) private var navigation
 
     @State private var filter = 0
     @State private var selected = Set<UUID>()
@@ -72,7 +73,7 @@ struct DecryptHistoryView: View {
                                 .disabled(isActive)
                             } else {
                                 Button {
-                                    ui.push(.record(record.id))
+                                    navigation.push(.record(record.id))
                                 } label: {
                                     HStack(spacing: 10) {
                                         row(record)

@@ -13,6 +13,7 @@ struct PackageSourceDetailView: View {
     @State private var deleting = false
     @State private var quickBuildInfo: QuickBuildInfo?
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.packageNavigation) private var navigation
 
     private var job: DownloadJob? { manager.jobs.first { $0.id == jobID } }
     private var url: URL? { job.flatMap { manager.fileURL($0) } ?? file }
@@ -123,7 +124,7 @@ struct PackageSourceDetailView: View {
                             Task { await ui.detect(url, force: true) }
                         }.disabled(ui.detecting.contains(url))
                         if ui.detections[url]?.state != .plain {
-                            Button("重新解密", systemImage: "lock.open") { ui.requestStart(url: url, job: job) }
+                            Button("重新解密", systemImage: "lock.open") { requestStart(url) }
                         }
                         Button("删除原始 IPA", systemImage: "trash", role: .destructive) { confirmingDelete = true }
                             .disabled(isProtected || deleting)
@@ -151,6 +152,17 @@ struct PackageSourceDetailView: View {
             confirmTitle: "删除原始 IPA"
         ) {
             remove()
+        }
+    }
+
+    private func requestStart(_ url: URL) {
+        guard navigation.isLocal else { ui.requestStart(url: url, job: job); return }
+        Task { @MainActor in
+            await ui.detect(url)
+            switch ui.startDownloadedDecrypt(url: url, displayName: name, job: job) {
+            case .started(let id): navigation.push(.record(id))
+            case .unavailable(let reason): store.errorMessage = reason
+            }
         }
     }
 
@@ -230,7 +242,7 @@ struct PackageSourceDetailView: View {
     @ViewBuilder private func heroPrimaryControl(url: URL) -> some View {
         if let active = activeAttempt {
             Button {
-                ui.push(.record(active.id))
+                navigation.push(.record(active.id))
             } label: {
                 Text("查看解密进度").frame(maxWidth: .infinity)
             }
@@ -238,14 +250,14 @@ struct PackageSourceDetailView: View {
         } else if let output = latestCleanOutput {
             VStack(spacing: 10) {
                 Button {
-                    ui.push(.record(output.id))
+                    navigation.push(.record(output.id))
                 } label: {
                     Text("查看解密结果").frame(maxWidth: .infinity)
                 }
                 .buttonStyle(PrimaryButtonStyle())
 
                 if ui.detections[url]?.state != .plain {
-                    Button("重新解密") { ui.requestStart(url: url, job: job) }
+                    Button("重新解密") { requestStart(url) }
                         .font(.subheadline.weight(.medium))
                         .buttonStyle(.borderless)
                         .frame(minHeight: 36)
@@ -260,7 +272,7 @@ struct PackageSourceDetailView: View {
             .buttonStyle(PrimaryButtonStyle())
         } else {
             Button {
-                ui.requestStart(url: url, job: job)
+                requestStart(url)
             } label: {
                 HStack(spacing: 8) {
                     if ui.detecting.contains(url) { ProgressView().tint(UX.onAccent) }

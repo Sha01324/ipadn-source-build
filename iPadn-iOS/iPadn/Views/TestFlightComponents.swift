@@ -446,27 +446,9 @@ struct TFDecryptTarget: Identifiable {
 
 struct TFDecryptModalSheet: View {
     let recordID: UUID
-    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        NavigationStack {
-            DecryptDetailView(recordID: recordID)
-                .toolbar {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("完成") { dismiss() }
-                    }
-                }
-                .navigationDestination(for: PackageRoute.self) { route in
-                    switch route {
-                    case let .log(id):
-                        DecryptLogView(recordID: id)
-                    case .help:
-                        DecryptHelpView()
-                    default:
-                        EmptyView()
-                    }
-                }
-        }
+        StandaloneIPADecryptView(recordID: recordID)
     }
 }
 

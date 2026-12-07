@@ -11,6 +11,7 @@ struct DecryptDetailView: View {
     @EnvironmentObject private var store: ToolStore
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.packageNavigation) private var navigation
 
     @State private var presentation: PackageFilePresentation?
     @State private var deletion: String?
@@ -71,7 +72,7 @@ struct DecryptDetailView: View {
                     if let record {
                         if let source = ui.source(for: record, manager: manager), !live {
                             Button("重新解密", systemImage: "arrow.clockwise") {
-                                if let retry { retry() } else { ui.requestStart(url: source, job: sourceJob(record)) }
+                                if let retry { retry() } else { restart(record, source: source) }
                             }
                         }
                         if ui.currentOutput(record) != nil {
@@ -253,7 +254,7 @@ struct DecryptDetailView: View {
                     Button {
                         export(record, kind: .save)
                     } label: {
-                        Text(record.state == .plain ? "保存原始 IPA" : "保存到文件").frame(maxWidth: .infinity)
+                        Text(LocalizedStringKey(DecryptExportPolicy.saveTitle(isPlain: record.state == .plain))).frame(maxWidth: .infinity)
                     }
                     .buttonStyle(PrimaryButtonStyle())
                     .disabled(service.isRunning)
@@ -262,7 +263,7 @@ struct DecryptDetailView: View {
                     Button {
                         export(record, kind: .share)
                     } label: {
-                        Label("分享 IPA", systemImage: "square.and.arrow.up")
+                        Label(LocalizedStringKey(DecryptExportPolicy.shareTitle(isPlain: record.state == .plain)), systemImage: "square.and.arrow.up")
                     }
                     .font(.subheadline.weight(.medium))
                     .buttonStyle(.borderless)
@@ -274,7 +275,7 @@ struct DecryptDetailView: View {
             VStack(spacing: 10) {
                 if let url = ui.source(for: record, manager: manager) {
                     Button {
-                        if let retry { retry() } else { ui.requestStart(url: url, job: sourceJob(record)) }
+                        if let retry { retry() } else { restart(record, source: url) }
                     } label: {
                         Text("重新解密").frame(maxWidth: .infinity)
                     }
@@ -388,10 +389,10 @@ struct DecryptDetailView: View {
             if let source = ui.source(for: record, manager: manager) {
                 let targetRoute = sourceJob(record).map { PackageRoute.source($0.id) } ?? .file(source)
                 Button {
-                    if ui.previousRoute == targetRoute {
+                    if !navigation.isLocal && ui.previousRoute == targetRoute {
                         dismiss()
                     } else {
-                        ui.push(targetRoute)
+                        navigation.push(targetRoute)
                     }
                 } label: {
                     HStack {
@@ -419,13 +420,23 @@ struct DecryptDetailView: View {
                     .foregroundStyle(.secondary)
             }
 
-            if let url = ui.currentOutput(record) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(record.verification == .clean ? "解密产物" : "待检查产物")
-                    Text(verbatim: url.lastPathComponent)
-                        .font(.footnote.monospaced())
+            if let url = exportURL(record), record.state != .plain {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(record.verification == .clean ? "解密后 IPA" : "待检查产物")
+                    Text(verbatim: exportName(record))
+                        .font(.footnote)
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
+                        .accessibilityIdentifier("detail.output.filename")
+                    Text("应用内位置：iPadn → Decrypted")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Text("保存到「文件」可选择位置；分享会发送此产物的副本。原始 IPA 保持不变。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    DisclosureGroup("内部文件名") {
+                        Text(verbatim: url.lastPathComponent).font(.caption.monospaced()).textSelection(.enabled)
+                    }
                     if let bytes = record.outputBytes {
                         Text(Int64(bytes).byteLabel)
                             .font(.footnote.monospacedDigit())
@@ -434,6 +445,14 @@ struct DecryptDetailView: View {
                 }
             } else if record.outputName != nil {
                 Text(records.outputURL(for: record) != nil ? "产物已被后续处理替换" : "产物文件已不存在")
+                    .foregroundStyle(.secondary)
+            } else if DecryptOutcomeStyle(record) == .success {
+                Text("未找到可导出的解密产物，不会使用原始 IPA 代替。")
+                    .foregroundStyle(.secondary)
+            }
+            if record.state == .plain {
+                Text("此 IPA 原本未加密；保存和分享使用原始文件，不会生成解密副本。")
+                    .font(.footnote)
                     .foregroundStyle(.secondary)
             }
         }
@@ -460,15 +479,29 @@ struct DecryptDetailView: View {
 
     private func sourceJob(_ record: DecryptRecord) -> DownloadJob? { ui.job(for: record, manager: manager) }
     private func exportURL(_ record: DecryptRecord) -> URL? {
-        record.state == .plain ? ui.source(for: record, manager: manager) : ui.currentOutput(record)
+        DecryptExportPolicy.url(isPlain: record.state == .plain,
+                                source: ui.source(for: record, manager: manager), output: ui.currentOutput(record))
+    }
+
+    private func exportName(_ record: DecryptRecord) -> String {
+        DecryptExportPolicy.filename(appName: PackageStage.displayName(record.appName), version: record.version,
+                                     isPlain: record.state == .plain, verified: record.verification == .clean)
+    }
+
+    private func restart(_ record: DecryptRecord, source: URL) {
+        guard navigation.isLocal else { ui.requestStart(url: source, job: sourceJob(record)); return }
+        Task { @MainActor in
+            await ui.detect(source)
+            switch ui.startDownloadedDecrypt(url: source, displayName: record.appName, job: sourceJob(record)) {
+            case .started(let id): navigation.push(.record(id))
+            case .unavailable(let reason): store.errorMessage = reason
+            }
+        }
     }
 
     private func export(_ record: DecryptRecord, kind: PackageFilePresentation.Kind) {
         guard let url = exportURL(record), !service.isRunning else { return }
-        let suffix = record.state == .plain ? "" : record.verification == .clean ? "_decrypted" : "_PARTIAL"
-        let cleanName = PackageStage.displayName(record.appName)
-        let name = [cleanName, record.version].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "_") + suffix + ".ipa"
-        do { presentation = try PackageFileActions.prepare(url, name: name, kind: kind) }
+        do { presentation = try PackageFileActions.prepare(url, name: exportName(record), kind: kind) }
         catch { store.errorMessage = error.localizedDescription }
     }
 
