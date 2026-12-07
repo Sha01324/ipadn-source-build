@@ -8,7 +8,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 35
     env:
-      HYBRID_OUT: ${{ runner.temp }}/hybrid-out
+      HYBRID_OUT: /tmp/hybrid-out
     steps:
       - name: Materialize pinned diagnostic only
         shell: bash
