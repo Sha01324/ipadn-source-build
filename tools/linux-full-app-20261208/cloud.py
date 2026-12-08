@@ -86,6 +86,9 @@ elif sys.argv[1]=='compile':
  from prepare_state import prepare
  app,adaptation=prepare(app,SRC,W/'state-compatible-source')
  save('STATE-COMPATIBILITY.json',adaptation)
+ anchor=W/'state-compatible-source/ShortcutsMetadataAnchor.swift';anchor.write_text('import AppIntents\n@_cdecl("ipadn_preserve_shortcuts_metadata")\npublic func ipadnPreserveShortcutsMetadata() -> UnsafeRawPointer {\n unsafeBitCast(ToolShortcuts.self, to: UnsafeRawPointer.self)\n}\n')
+ app.append(anchor)
+ common=[x for x in common if x not in ('-O','-Osize','-whole-module-optimization')]+['-Onone']
  common+=['-strict-concurrency=targeted','-enable-cross-import-overlays','-Rcross-import']
  compile('iPadn',app)
  # ld64 requires normalized target lists from the fixed third-party SDK.
