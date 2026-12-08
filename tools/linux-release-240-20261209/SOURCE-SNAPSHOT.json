@@ -1,11 +1,11 @@
 {
   "schema": "ipadn-release240-snapshot/v1",
   "version": "2.4.0(47)",
-  "utc": "2026-12-08T17:07:48.638236+00:00",
+  "utc": "2026-12-08T17:12:40.653610+00:00",
   "source_root": "/var/minis/shared/ipadn-audit/release-work/2.4.0-47/iPadn-iOS",
-  "manifest_sha256": "97e17b877971f5a20478a75589ab71b0d59eb1495802d817a58d63d7e51f96b2",
+  "manifest_sha256": "a5181febb10fa3c1a838a59be7a1bf1b3d4d1f21eb4816889e7393bda6ab18ca",
   "files": 322,
-  "bytes": 122576143,
+  "bytes": 122576469,
   "records": [
     {
       "path": "iPadn-iOS/.gitignore",
@@ -1703,9 +1703,9 @@
     },
     {
       "path": "iPadn-iOS/iPadn.xcodeproj/project.pbxproj",
-      "bytes": 88112,
-      "sha256": "92cf92eb1b54c78e51489e2745310584d1091a5f079bcd6ec8e41aa003843069",
-      "blob": "1380de3f5873c359ac95b71629215dc1cfdda45c",
+      "bytes": 88438,
+      "sha256": "7a4871e13245dc363eea95042927650cc3ac14438a604bc9d98b12b107eb61a1",
+      "blob": "c0dd4525af1dc83eda5b07a9d2cdb459eff23beb",
       "mode": "100644"
     },
     {

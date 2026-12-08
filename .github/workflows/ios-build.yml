@@ -37,7 +37,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p "$FULL_OUT/tools"
-          cp tools/linux-release-240-20261209/* "$FULL_OUT/tools/"
+          cp tools/linux-release-240-20261209/*.py tools/linux-release-240-20261209/*.json "$FULL_OUT/tools/"
           git status --porcelain > "$FULL_OUT/checkout-status.txt"
           git rev-parse HEAD > "$FULL_OUT/git-head.txt"
           git rev-parse 'HEAD^{tree}' > "$FULL_OUT/git-tree.txt"

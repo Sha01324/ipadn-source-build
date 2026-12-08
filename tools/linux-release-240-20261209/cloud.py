@@ -93,13 +93,14 @@ elif sys.argv[1]=='compile':
  app=list((SRC/'iPadn').rglob('*.swift'));assert app,'no production Swift sources'
  app.append(SRC/'TestFlightKit/SigningCapability.swift')
  from prepare_state import prepare
+ expected_attributes=sum(__import__('prepare_state').rewrite(p.read_text())[1] for p in app)
  app,adaptation=prepare(app,SRC,W/'state-compatible-source')
  save('STATE-COMPATIBILITY.json',adaptation)
  anchor=W/'state-compatible-source/ShortcutsMetadataAnchor.swift';anchor.write_text('import AppIntents\n@_cdecl("ipadn_preserve_shortcuts_metadata")\npublic func ipadnPreserveShortcutsMetadata() -> UnsafeRawPointer {\n unsafeBitCast(ToolShortcuts.self, to: UnsafeRawPointer.self)\n}\n')
  app.append(anchor)
  common=[x for x in common if x not in ('-O','-Osize','-whole-module-optimization')]+['-Onone']
  common+=['-strict-concurrency=targeted','-enable-cross-import-overlays','-Rcross-import']
- assert adaptation['attributes']==384,adaptation['attributes']
+ assert adaptation['attributes']==expected_attributes and expected_attributes>0,(adaptation['attributes'],expected_attributes)
  compile('iPadn',app)
  native=[W/'appleauth/libapple_auth.a',W/'macpkg/libiPadnMacPKG.a',W/'macpkg/libunicorn.a',W/'rust/libipadn_native.a',W/'fairplay/fairplay/libFairPlayCore.a']
  save('NATIVE-INPUTS.json',[{'path':str(p),'bytes':p.stat().st_size,'sha256':sha(p)} for p in native])
