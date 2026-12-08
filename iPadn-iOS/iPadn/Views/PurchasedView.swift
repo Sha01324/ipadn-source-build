@@ -106,9 +106,12 @@ struct PurchasedView: View {
                         Button("同步完整购买历史", systemImage: "clock.arrow.circlepath") {
                             Task { await store.refreshOwned(fullHistory: true) }
                         }
-                        .disabled(store.ownedLoading)
+                        .disabled(apple.active == nil || store.ownedLoading)
                         Button("找出已下架的应用", systemImage: "archivebox") { findDelisted() }
                             .disabled(store.owned.isEmpty || store.checkingListings)
+                        NavigationLink { PurchaseLedgerView() } label: {
+                            Label("内购与订阅账单（实验性）", systemImage: "doc.text")
+                        }
                         Button("导出为表格", systemImage: "tablecells") { export() }
                             .disabled(store.owned.isEmpty)
                     } label: {
@@ -120,7 +123,7 @@ struct PurchasedView: View {
                         .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Circle())
                     }
-                    .disabled(apple.active == nil || selecting)
+                    .disabled(selecting)
                     .accessibilityLabel("更多操作")
                     .accessibilityIdentifier("purchased.more")
                 }

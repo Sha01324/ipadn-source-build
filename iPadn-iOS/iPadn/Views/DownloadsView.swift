@@ -302,60 +302,7 @@ struct DownloadsView: View {
         .sheet(item: $inspecting, onDismiss: flushPackageNavigation) { item in
             PackageNavigationStack {
                 if let job = manager.jobs.first(where: { $0.id == item.id }) {
-                    Form {
-                        Section { AppRow(app: packageDisplayApp(job)); TaskStatusPill(status: job.status) }
-                        Section("任务信息") {
-                            LabeledContent("客户端") {
-                                HStack(spacing: 6) {
-                                    PlatformGlyph(platform: job.platformLabel, size: 14)
-                                    Text(verbatim: PlatformGlyph.displayName(for: job.platformLabel))
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            LabeledContent("添加时间", value: job.createdAt.formatted(date: .abbreviated, time: .shortened))
-                            TaskSizeRows(job: job, progress: manager.progress(for: job.id))
-                            if let marketing = job.resolvedMarketingVersion {
-                                LabeledContent("商店版本", value: marketing)
-                            }
-                            let packageShort = job.app.version.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !packageShort.isEmpty && packageShort != AppVersion.unknown {
-                                LabeledContent("包内版本", value: packageShort)
-                            }
-                            if let build = job.resolvedBundleVersion {
-                                LabeledContent("构建号", value: build)
-                            }
-                            if let versionID = job.resolvedExternalVersionID {
-                                LabeledContent("商店版本 ID", value: versionID)
-                            }
-                            if let account = job.account { LabeledContent("Apple 账号", value: account) }
-                        }
-                        if let error = job.error { Section("未完成原因") { Text(error).font(.subheadline) } }
-                        if job.status == .completed {
-                            if let file = manager.fileURL(job) {
-                                if job.rawFormat == nil {
-                                    Section {
-                                        PackagePlatformRow(file: file)
-                                        PackageBuildInfoRows(file: file)
-                                        NavigationLink { PackageInfoView(file: file, job: job) } label: {
-                                            Label("安装包信息", systemImage: "info.circle")
-                                        }
-                                        .accessibilityIdentifier("download.package-info")
-                                        if store.settings.proMode {
-                                            NavigationLink { PackageContentsView(file: file) } label: {
-                                                Label("浏览安装包内容", systemImage: "folder")
-                                            }
-                                            .accessibilityIdentifier("download.package-contents")
-                                        }
-                                    }
-                                }
-                                Section { ShareLink(item: file) { Label("导出文件", systemImage: "square.and.arrow.up") } }
-                                if file.pathExtension.lowercased() == "ipa" {
-                                    decryptSection(job: job, file: file)
-                                }
-                            }
-                        }
-                    }.toolPage().navigationTitle("任务详情").navigationBarTitleDisplayMode(.inline)
-                        .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { inspecting = nil } } }
+                    DownloadTaskDetailContent(job: job, displayApp: packageDisplayApp(job), file: manager.fileURL(job)) { inspecting = nil }
                 }
             }.presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
         }
@@ -537,18 +484,7 @@ struct DownloadsView: View {
               file.pathExtension.lowercased() == "ipa" else { return }
         downloadedDecrypt = DownloadedDecryptTarget(file: file, job: job, name: job.app.name)
     }
-    @ViewBuilder private func decryptSection(job: DownloadJob, file: URL) -> some View {
-        Section("砸壳 / 解密") {
-            LabeledContent("原始 IPA", value: PackageStage.detection(packages.detections[file]))
-                .task(id: file) { await packages.detect(file) }
-            NavigationLink {
-                DownloadedIPADecryptView(file: file, job: job, displayName: job.app.name)
-            } label: {
-                Label("砸壳 / 解密 IPA", systemImage: "lock.open")
-            }
-            .accessibilityIdentifier("download.details.decrypt")
-        }
-    }
+
     private func shareAction(_ job: DownloadJob) -> [RevealAction] {
         guard job.status == .completed, manager.fileURL(job) != nil else { return [] }
         return [RevealAction(title: "分享", systemImage: "square.and.arrow.up", tint: .blue, role: nil) {
@@ -1171,9 +1107,7 @@ struct DownloadsView: View {
 
                 if item.fileURL.pathExtension.lowercased() == "ipa" {
                     Section("砸壳 / 解密") {
-                        NavigationLink {
-                            DownloadedIPADecryptView(file: item.fileURL, job: nil, displayName: item.displayName)
-                        } label: {
+                        NavigationLink(value: DownloadedIPADecryptRoute(file: item.fileURL, job: nil, displayName: item.displayName)) {
                             Label("砸壳 / 解密 IPA", systemImage: "lock.open")
                         }
                     }
@@ -1781,7 +1715,7 @@ private struct AddDownloadSheet: View {
 }
 
 /// Download entry point only; progress, errors, verification and export retain the existing detail UI.
-private struct DownloadedIPADecryptView: View {
+struct DownloadedIPADecryptView: View {
     let file: URL
     let job: DownloadJob?
     let displayName: String
@@ -1791,6 +1725,14 @@ private struct DownloadedIPADecryptView: View {
     @State private var reason: String?
     @State private var deviceReason: String?
     @Environment(\.packageNavigation) private var navigation
+
+    init(file: URL, job: DownloadJob?, displayName: String, presentation: FairPlayPresentation = .shared) {
+        self.file = file
+        self.job = job
+        self.displayName = displayName
+        _ui = ObservedObject(wrappedValue: presentation)
+        _records = ObservedObject(wrappedValue: presentation.records)
+    }
 
     private var detection: IPADetection? { ui.detections[file] }
     private var latest: DecryptRecord? { ui.attempts(url: file, jobID: job?.id).first }
@@ -1833,6 +1775,7 @@ private struct DownloadedIPADecryptView: View {
                     NavigationLink(value: PackageRoute.record(latest.id)) {
                         Label(latest.state == .running ? "查看解密进度" : "查看处理结果", systemImage: "lock.open")
                     }
+                    .accessibilityIdentifier("downloaded-ipa.result")
                 }
             }
             Section {
@@ -1840,7 +1783,7 @@ private struct DownloadedIPADecryptView: View {
                 Button("重新检查加密状态", systemImage: "arrow.clockwise") {
                     Task { await ui.detect(file, force: true) }
                 }.disabled(ui.detecting.contains(file) || ui.protects(url: file))
-                NavigationLink { DecryptHelpView() } label: {
+                NavigationLink(value: PackageRoute.help) {
                     Label("使用说明与兼容性", systemImage: "questionmark.circle")
                 }
             }
@@ -1863,6 +1806,84 @@ private struct DownloadedIPADecryptView: View {
         switch ui.startDownloadedDecrypt(url: file, displayName: displayName, job: job) {
         case .started(let id): navigation.push(.record(id))
         case .unavailable(let message): reason = message
+        }
+    }
+}
+
+/// Shared by the downloads sheet and its UIKit-hosted navigation regression.
+struct DownloadTaskDetailContent: View {
+    let job: DownloadJob
+    let displayApp: StoreApp
+    let file: URL?
+    @ObservedObject var packages = FairPlayPresentation.shared
+    var done: () -> Void
+    @EnvironmentObject private var store: ToolStore
+    @EnvironmentObject private var manager: DownloadManager
+
+    var body: some View {
+                    Form {
+                        Section { AppRow(app: displayApp); TaskStatusPill(status: job.status) }
+                        Section("任务信息") {
+                            LabeledContent("客户端") {
+                                HStack(spacing: 6) {
+                                    PlatformGlyph(platform: job.platformLabel, size: 14)
+                                    Text(verbatim: PlatformGlyph.displayName(for: job.platformLabel))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            LabeledContent("添加时间", value: job.createdAt.formatted(date: .abbreviated, time: .shortened))
+                            TaskSizeRows(job: job, progress: manager.progress(for: job.id))
+                            if let marketing = job.resolvedMarketingVersion {
+                                LabeledContent("商店版本", value: marketing)
+                            }
+                            let packageShort = job.app.version.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !packageShort.isEmpty && packageShort != AppVersion.unknown {
+                                LabeledContent("包内版本", value: packageShort)
+                            }
+                            if let build = job.resolvedBundleVersion {
+                                LabeledContent("构建号", value: build)
+                            }
+                            if let versionID = job.resolvedExternalVersionID {
+                                LabeledContent("商店版本 ID", value: versionID)
+                            }
+                            if let account = job.account { LabeledContent("Apple 账号", value: account) }
+                        }
+                        if let error = job.error { Section("未完成原因") { Text(error).font(.subheadline) } }
+                        if job.status == .completed {
+                            if let file {
+                                if job.rawFormat == nil {
+                                    Section {
+                                        PackagePlatformRow(file: file)
+                                        PackageBuildInfoRows(file: file)
+                                        NavigationLink { PackageInfoView(file: file, job: job) } label: {
+                                            Label("安装包信息", systemImage: "info.circle")
+                                        }
+                                        .accessibilityIdentifier("download.package-info")
+                                        if store.settings.proMode {
+                                            NavigationLink { PackageContentsView(file: file) } label: {
+                                                Label("浏览安装包内容", systemImage: "folder")
+                                            }
+                                            .accessibilityIdentifier("download.package-contents")
+                                        }
+                                    }
+                                }
+                                Section { ShareLink(item: file) { Label("导出文件", systemImage: "square.and.arrow.up") } }
+                                if file.pathExtension.lowercased() == "ipa" {
+                                    decryptSection(job: job, file: file)
+                                }
+                            }
+                        }
+                    }.toolPage().navigationTitle("任务详情").navigationBarTitleDisplayMode(.inline)
+                        .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成", action: done) } }
+    }
+    @ViewBuilder private func decryptSection(job: DownloadJob, file: URL) -> some View {
+        Section("砸壳 / 解密") {
+            LabeledContent("原始 IPA", value: PackageStage.detection(packages.detections[file]))
+                .task(id: file) { await packages.detect(file) }
+            NavigationLink(value: DownloadedIPADecryptRoute(file: file, job: job, displayName: job.app.name)) {
+                Label("砸壳 / 解密 IPA", systemImage: "lock.open")
+            }
+            .accessibilityIdentifier("download.details.decrypt")
         }
     }
 }
