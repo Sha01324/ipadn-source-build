@@ -10,6 +10,11 @@ struct DecryptLogView: View {
     @State private var follow = true
     @State private var presentation: PackageFilePresentation?
 
+    init(recordID: UUID, records: DecryptRecordStore = .shared) {
+        self.recordID = recordID
+        _records = ObservedObject(wrappedValue: records)
+    }
+
     private var record: DecryptRecord? { records.records.first { $0.id == recordID } }
     private var ownsLog: Bool { service.activeRecordID == recordID }
 
