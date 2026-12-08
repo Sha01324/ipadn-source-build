@@ -9,8 +9,8 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 40
     env:
-      FULL_OUT: ${{ runner.temp }}/full-out
-      FULL_WORK: ${{ runner.temp }}/full-work
+      FULL_OUT: /tmp/linux-full-app-20261208-out
+      FULL_WORK: /tmp/linux-full-app-20261208-work
     steps:
       - uses: actions/checkout@v4
         with:
@@ -52,7 +52,7 @@ jobs:
         if: always()
         with:
           name: linux-full-app-20261208
-          path: ${{ runner.temp }}/full-out/
+          path: /tmp/linux-full-app-20261208-out/
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 7
