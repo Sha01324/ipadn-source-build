@@ -71,6 +71,7 @@ elif sys.argv[1]=='compile':
  cache=W/'cache';cache.mkdir(exist_ok=True);mods=OUT/'modules';mods.mkdir(exist_ok=True);objs=OUT/'objects';objs.mkdir(exist_ok=True)
  aa=W/'appleauth/source/vendor/AppleAuth';headers=aa/'Artifacts/apple_auth.xcframework/ios-arm64/Headers'
  common=[str(front),'-frontend','-target','arm64-apple-ios16.0','-sdk',str(SDK),'-resource-dir',str(resource),'-module-cache-path',str(cache),'-swift-version','5','-parse-as-library','-O','-whole-module-optimization','-I',str(mods),'-I',str(headers),'-I',str(SRC/'FairPlayCore/include'),'-Xcc','-Wno-deprecated-declarations']
+ common+=[ '-load-plugin-executable',str(front.parent/'swift-builtin-macros')+'#SwiftMacros,ObservationMacros,FoundationMacros,TestingMacros']
  manifest={}
  def compile(name,files):
   files=sorted(files);assert files
