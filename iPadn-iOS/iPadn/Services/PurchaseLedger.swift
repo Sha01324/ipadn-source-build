@@ -144,6 +144,10 @@ enum PurchaseLedgerCSV {
         var rows = [["来源（用户确认）", "订单号", "发票日期", "订单总额原文（勿逐行求和）", "待处理", "行标识", "名称", "行日期", "行金额原文", "类型", "媒体类型", "订阅历史描述（非当前权益）", "免费", "Credit"]]
         func flag(_ value: Bool?) -> String { value.map { $0 ? "是" : "否" } ?? "未知" }
         for invoice in invoices {
+            if invoice.lines.isEmpty {
+                // An accepted invoice must not disappear just because no line details are available.
+                rows.append([source, invoice.order ?? invoice.id, invoice.date ?? "", invoice.amount ?? "", flag(invoice.pending), "", "", "", "", "", "", "", "未知", "未知"])
+            }
             for line in invoice.lines {
                 rows.append([source, invoice.order ?? invoice.id, invoice.date ?? "", invoice.amount ?? "", flag(invoice.pending), line.id, line.name, line.date ?? "", line.amount ?? "", line.kind ?? "", line.mediaType ?? "", line.subscription ?? "", flag(line.isFree), flag(line.isCredit)])
             }
@@ -152,13 +156,27 @@ enum PurchaseLedgerCSV {
     }
 }
 
+/// Request-layer RAP allowlist. No frame/load-type exclusions: child realms cannot bypass it.
+/// Login domains are not observed or rewritten. Unknown RAP APIs fail closed.
+enum PurchaseLedgerContentRules {
+    static let encoded = #"""
+    [
+      {"trigger":{"url-filter":"^https?://reportaproblem\\.apple\\.com(:[0-9]+)?/"},"action":{"type":"block"}},
+      {"trigger":{"url-filter":"^https://reportaproblem\\.apple\\.com/(__logged_in)?([?].*)?$","url-filter-is-case-sensitive":true,"resource-type":["document"]},"action":{"type":"ignore-previous-rules"}},
+      {"trigger":{"url-filter":"^https://reportaproblem\\.apple\\.com/.*\\.(js|css|png|jpg|jpeg|gif|svg|ico|webp|woff|woff2|ttf)([?].*)?$","url-filter-is-case-sensitive":true,"resource-type":["script","style-sheet","image","font"]},"action":{"type":"ignore-previous-rules"}},
+      {"trigger":{"url-filter":"^https?://reportaproblem\\.apple\\.com(:[0-9]+)?/api/"},"action":{"type":"block"}},
+      {"trigger":{"url-filter":"^https://reportaproblem\\.apple\\.com/api/purchase/search$","url-filter-is-case-sensitive":true,"resource-type":["raw"]},"action":{"type":"ignore-previous-rules"}}
+    ]
+    """#
+}
+
 /// Injected only in the RAP main frame. Account identifiers, cookies and XSRF stay inside WebKit.
 /// Observing a request does not start synchronization; run() is invoked only by the native button.
 enum PurchaseLedgerWebScript {
     static let observer = #"""
     (() => {
       'use strict';
-      if (location.protocol !== 'https:' || location.hostname !== 'reportaproblem.apple.com' || window.top !== window) return;
+      if (location.origin !== 'https://reportaproblem.apple.com' || window.top !== window) return;
       const endpoint = location.origin + '/api/purchase/search';
       const send = value => window.webkit.messageHandlers.purchaseLedger.postMessage(value);
       const documentID = crypto.randomUUID();
@@ -225,18 +243,42 @@ enum PurchaseLedgerWebScript {
         return xhrSend.call(this, body);
       };
       function project(root, page) {
-        if (!root || !Array.isArray(root.purchases) || typeof root.nextBatchId !== 'string') throw new Error();
-        if (root.purchases.length > 1000 || root.nextBatchId.length > 4096) throw new Error();
-        const pick = (object, keys) => Object.fromEntries(keys.filter(k => object[k] !== undefined).map(k => [k,object[k]]));
+        const object = x => x !== null && typeof x === 'object' && !Array.isArray(x);
+        const bytes = x => new TextEncoder().encode(x).length;
+        const text = (x, required=false) => {
+          if (x === undefined || x === null) { if (required) throw new Error(); return x; }
+          if (typeof x !== 'string' || bytes(x) > 4096 || (required && !x.length)) throw new Error();
+          return x;
+        };
+        const pick = (input, strings, booleans=[]) => {
+          if (!object(input)) throw new Error();
+          const result = {};
+          for (const key of strings) { const v = text(input[key]); if (v !== undefined) result[key] = v; }
+          for (const key of booleans) {
+            const v = input[key];
+            if (v !== undefined && v !== null && typeof v !== 'boolean') throw new Error();
+            if (v !== undefined) result[key] = v;
+          }
+          return result;
+        };
+        if (!object(root) || !Array.isArray(root.purchases)) throw new Error();
+        if (typeof root.nextBatchId !== 'string') throw new Error();
+        text(root.nextBatchId); // Empty cursor alone marks the observed source's terminal batch.
+        if (root.purchases.length > 1000) throw new Error();
         return {nextBatchId:root.nextBatchId ? 'page-' + page : '', purchases:root.purchases.map(p => {
-          if (!p || !Array.isArray(p.plis) || p.plis.length > 5000) throw new Error();
-          const invoice = pick(p, ['purchaseId','weborder','invoiceDate','purchaseDate','invoiceAmount','isPendingPurchase']);
+          if (!object(p) || !Array.isArray(p.plis) || p.plis.length > 5000) throw new Error();
+          const invoice = pick(p, ['purchaseId','weborder','invoiceDate','purchaseDate','invoiceAmount'], ['isPendingPurchase']);
+          text(invoice.purchaseId, true);
           invoice.plis = p.plis.map(item => {
-            if (!item || !item.localizedContent) throw new Error();
-            const line = pick(item, ['itemId','purchaseId','title','pliDate','amountPaid','lineItemType','isFreePurchase','isCredit']);
+            if (!object(item) || !object(item.localizedContent)) throw new Error();
+            const line = pick(item, ['itemId','purchaseId','title','pliDate','amountPaid','lineItemType'], ['isFreePurchase','isCredit']);
+            text(line.itemId, true);
+            if (line.purchaseId != null && line.purchaseId !== invoice.purchaseId) throw new Error();
             line.localizedContent = pick(item.localizedContent, ['nameForDisplay','mediaType','subscriptionCoverageDescription']);
-            if (typeof item.subscriptionInfo === 'string') line.subscriptionInfo = item.subscriptionInfo;
-            else if (item.subscriptionInfo && typeof item.subscriptionInfo === 'object' && !Array.isArray(item.subscriptionInfo)) line.subscriptionInfo = pick(item.subscriptionInfo,['subscriptionType']);
+            if (!(line.localizedContent.nameForDisplay || line.title)) throw new Error();
+            if (typeof item.subscriptionInfo === 'string') line.subscriptionInfo = text(item.subscriptionInfo);
+            else if (object(item.subscriptionInfo)) line.subscriptionInfo = pick(item.subscriptionInfo, ['subscriptionType']);
+            else if (item.subscriptionInfo != null && !Array.isArray(item.subscriptionInfo)) throw new Error();
             return line;
           }); return invoice;
         })};
@@ -246,7 +288,17 @@ enum PurchaseLedgerWebScript {
         documentID,
         announce() { if (context) send({kind:'ready', documentID}); },
         cancel() { serial++; if (aborter) aborter.abort(); },
-        async run(runID) {
+        async run(runID, generationID) {
+          if (typeof runID !== 'string' || runID.length > 64) return;
+          if (!context) { send({kind:'failed', documentID, runID}); return; }
+          if (typeof generationID !== 'string' || generationID.length > 64) return;
+          // Do not let an unapproved/replayed invocation cancel an already approved run.
+          const beforeAuthorization = serial;
+          let approved = false;
+          try {
+            approved = await window.webkit.messageHandlers.purchaseLedgerAuthorization.postMessage({documentID, runID, generationID});
+          } catch (_) { return; }
+          if (approved !== true || beforeAuthorization !== serial) return;
           const mine = ++serial;
           if (!context) { send({kind:'failed', documentID, runID}); return; }
           const saved = context; const source = signature;

@@ -55,6 +55,31 @@ final class PurchaseLedgerTests: XCTestCase {
         let csv = PurchaseLedgerCSV.make(try PurchaseLedgerParser.parse(fixture()).invoices, source: "=bad")
         XCTAssertTrue(String(decoding: csv, as: UTF8.self).contains("\"'=bad\""))
     }
+    func testEmptyInvoiceSurvivesCSVExport() throws {
+        let data = Data(#"{"nextBatchId":"","purchases":[{"purchaseId":"EMPTY-ORDER","weborder":"WEB-EMPTY","invoiceAmount":"$9.99","plis":[]}]}"#.utf8)
+        var value = PurchaseLedgerAccumulator()
+        try value.ingest(PurchaseLedgerParser.parse(data))
+        XCTAssertEqual(value.invoices.count, 1)
+        XCTAssertTrue(value.invoices[0].lines.isEmpty)
+        let csv = String(decoding: PurchaseLedgerCSV.make(value.invoices, source: "=source"), as: UTF8.self)
+        XCTAssertTrue(csv.contains("WEB-EMPTY"))
+        XCTAssertTrue(csv.contains("$9.99"))
+        XCTAssertTrue(csv.contains("'=source"))
+        XCTAssertEqual(csv.components(separatedBy: "\r\n").count, 2)
+    }
+    func testRequestRulesDefaultDenyAndExactRawException() throws {
+        let data = Data(PurchaseLedgerContentRules.encoded.utf8)
+        let rules = try JSONSerialization.jsonObject(with: data) as! [[String: Any]]
+        XCTAssertEqual(rules.count, 5)
+        let first = rules[0]["trigger"] as! [String: Any]
+        XCTAssertNil(first["resource-type"])
+        XCTAssertNil(first["if-domain"])
+        XCTAssertNil(first["unless-domain"])
+        XCTAssertEqual((rules[0]["action"] as! [String: String])["type"], "block")
+        let last = rules[4]["trigger"] as! [String: Any]
+        XCTAssertEqual(last["resource-type"] as? [String], ["raw"])
+        XCTAssertEqual(last["url-filter"] as? String, #"^https://reportaproblem\.apple\.com/api/purchase/search$"#)
+    }
     func testLimitsAndEndedAccumulator() throws {
         XCTAssertThrowsError(try PurchaseLedgerParser.parse(Data(repeating: 32, count: PurchaseLedgerParser.maxBytes + 1)))
         XCTAssertThrowsError(try PurchaseLedgerParser.parse(fixture(name: String(repeating: "x", count: 4097))))

@@ -3,10 +3,13 @@ import WebKit
 import UniformTypeIdentifiers
 
 @MainActor
-private final class PurchaseLedgerMessageProxy: NSObject, WKScriptMessageHandler {
+private final class PurchaseLedgerMessageProxy: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerWithReply {
     weak var owner: PurchaseLedgerBrowser?
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         owner?.receive(message)
+    }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage, replyHandler: @escaping (Any?, String?) -> Void) {
+        replyHandler(owner?.authorize(message) ?? false, nil)
     }
 }
 
@@ -25,6 +28,9 @@ private final class PurchaseLedgerBrowser: NSObject, ObservableObject, WKNavigat
     private var runID: String?
     private var generation = UUID()
     private var pageLoaded = false
+    private var authorizationUsed = false
+    private var allowBlankReset = false
+    @Published private(set) var rulesReady = false
     private let proxy = PurchaseLedgerMessageProxy()
     let webView: WKWebView
 
@@ -37,12 +43,53 @@ private final class PurchaseLedgerBrowser: NSObject, ObservableObject, WKNavigat
         super.init()
         proxy.owner = self
         configuration.userContentController.add(proxy, name: "purchaseLedger")
+        configuration.userContentController.addScriptMessageHandler(proxy, contentWorld: .page, name: "purchaseLedgerAuthorization")
         webView.navigationDelegate = self
+        status = "正在准备网页请求安全规则；规则就绪前不会打开页面。"
+        WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "ipadn-purchase-ledger-readonly-v1", encodedContentRuleList: PurchaseLedgerContentRules.encoded) { [weak self] list, error in
+            guard let self else { return }
+            guard error == nil, let list else {
+                self.rulesReady = false
+                self.status = "网页请求安全规则无法加载；已禁止连接和同步，可使用 JSON 导入。"
+                return
+            }
+            self.webView.configuration.userContentController.add(list)
+            self.rulesReady = true
+            self.status = "网页请求安全规则已就绪；请主动连接并核对账号。"
+        }
     }
     var hasLabel: Bool { !sourceLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && sourceLabel.utf8.count <= 128 }
+    private func isRAP(_ url: URL?) -> Bool {
+        guard let url else { return false }
+        return url.scheme == "https" && url.host == "reportaproblem.apple.com" && (url.port == nil || url.port == 443) && url.user == nil && url.password == nil
+    }
+    private func trusted(_ message: WKScriptMessage) -> Bool {
+        message.frameInfo.isMainFrame && message.frameInfo.securityOrigin.protocol == "https" &&
+        message.frameInfo.securityOrigin.host == "reportaproblem.apple.com" &&
+        [0, 443].contains(message.frameInfo.securityOrigin.port) && isRAP(webView.url)
+    }
+    func authorize(_ message: WKScriptMessage) -> Bool {
+        guard rulesReady, pageLoaded, ready, running, confirmed, hasLabel, !authorizationUsed,
+              trusted(message), let body = message.body as? [String: Any],
+              let doc = body["documentID"] as? String, doc == documentID,
+              let id = body["runID"] as? String, id == runID,
+              let epoch = body["generationID"] as? String, epoch == generation.uuidString else { return false }
+        authorizationUsed = true // A page-world replay cannot start or cancel another run.
+        return true
+    }
     func connect() {
+        guard rulesReady else { return }
         clear()
         webView.load(URLRequest(url: URL(string: "https://reportaproblem.apple.com/")!))
+    }
+    func reload() {
+        guard rulesReady, !running else { return }
+        webView.reload()
+    }
+    func closePage() {
+        webView.stopLoading()
+        allowBlankReset = true // Only this native teardown may navigate the main frame to blank.
+        webView.loadHTMLString("", baseURL: nil)
     }
     func clear() {
         generation = UUID(); pageLoaded = false
@@ -53,17 +100,19 @@ private final class PurchaseLedgerBrowser: NSObject, ObservableObject, WKNavigat
     }
     func cancel() {
         let wasRunning = running
-        runID = nil; running = false
+        runID = nil; running = false; authorizationUsed = false
         webView.evaluateJavaScript("window.__ipadnPurchaseLedger?.cancel()", completionHandler: nil)
         if wasRunning { status = "已取消，保留的已接收记录不完整。" }
     }
     func sync() {
-        guard ready, confirmed, hasLabel, !running else { return }
+        guard rulesReady, pageLoaded, ready, confirmed, hasLabel, !running else { return }
         accumulator = PurchaseLedgerAccumulator(); isImport = false; lastUpdated = nil
         let id = UUID().uuidString
+        let epoch = generation.uuidString
+        authorizationUsed = false
         runID = id; running = true; status = "正在读取当前网页授权范围；尚未见末批。"
-        // UUID is the only interpolated value; never interpolate a user string or account identifier.
-        webView.evaluateJavaScript("(() => { if (!window.__ipadnPurchaseLedger) return false; void window.__ipadnPurchaseLedger.run('\(id)'); return true; })()") { [weak self] value, error in
+        // Only native UUIDs are interpolated. WebKit must obtain a one-use native reply before fetching.
+        webView.evaluateJavaScript("(() => { if (!window.__ipadnPurchaseLedger) return false; void window.__ipadnPurchaseLedger.run('\(id)', '\(epoch)'); return true; })()") { [weak self] value, error in
             if (error != nil || (value as? Bool) != true), self?.runID == id { self?.fail() }
         }
     }
@@ -71,10 +120,7 @@ private final class PurchaseLedgerBrowser: NSObject, ObservableObject, WKNavigat
         cancel(); status = "网页同步未完成。可能缺少当次上下文、授权过期、分页异常或格式变化；可重新打开页面或导入 JSON。"
     }
     func receive(_ message: WKScriptMessage) {
-        guard message.frameInfo.isMainFrame,
-              message.frameInfo.securityOrigin.protocol == "https",
-              message.frameInfo.securityOrigin.host == "reportaproblem.apple.com",
-              webView.url?.host == "reportaproblem.apple.com",
+        guard rulesReady, trusted(message),
               let body = message.body as? [String: Any],
               let kind = body["kind"] as? String,
               let doc = body["documentID"] as? String, doc.count <= 64 else { return }
@@ -126,15 +172,19 @@ private final class PurchaseLedgerBrowser: NSObject, ObservableObject, WKNavigat
         clear()
     }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        pageLoaded = webView.url?.host == "reportaproblem.apple.com"
+        pageLoaded = rulesReady && isRAP(webView.url)
         if pageLoaded { webView.evaluateJavaScript("window.__ipadnPurchaseLedger?.announce()", completionHandler: nil) }
     }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         cancel(); ready = false; status = "Apple 页面未能打开。请稍后重试；不会绕过登录挑战。"
     }
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        if action.request.url?.absoluteString == "about:blank" { decisionHandler(.allow); return }
-        guard let url = action.request.url, url.scheme == "https", let host = url.host,
+        guard rulesReady, action.targetFrame?.isMainFrame == true else { decisionHandler(.cancel); return }
+        if action.request.url?.absoluteString == "about:blank", allowBlankReset {
+            allowBlankReset = false; decisionHandler(.allow); return
+        }
+        guard let url = action.request.url, url.scheme == "https", (url.port == nil || url.port == 443),
+              url.user == nil, url.password == nil, let host = url.host,
               ["reportaproblem.apple.com", "idmsa.apple.com", "appleid.apple.com", "account.apple.com"].contains(host) else { decisionHandler(.cancel); return }
         if host == "reportaproblem.apple.com" {
             let method = (action.request.httpMethod ?? "GET").uppercased()
@@ -172,7 +222,7 @@ struct PurchaseLedgerView: View {
             } header: { Text("实验性 · 独立 RAP 来源") }
             Section {
                 Button("连接 Apple 官方购买记录", systemImage: "globe") { ledger.connect(); showBrowser = true }
-                    .disabled(ledger.running || !ledger.accumulator.invoices.isEmpty)
+                    .disabled(!ledger.rulesReady || ledger.running || !ledger.accumulator.invoices.isEmpty)
                 Button("导入购买记录 JSON（不是同步）", systemImage: "square.and.arrow.down") { importing = true }
                     .disabled(!ledger.hasLabel || !ledger.confirmed || ledger.running || !ledger.accumulator.invoices.isEmpty)
                 Text("JSON 格式：一个 RAP API 批次，顶层 purchases 数组和字符串 nextBatchId。只读入最小账单字段；不要导入 Cookie、cURL、密码或账号会话文件。")
@@ -186,7 +236,7 @@ struct PurchaseLedgerView: View {
                     ledger.clear(); ledger.sourceLabel = ""
                     ledger.webView.stopLoading()
                     ledger.webView.configuration.websiteDataStore.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) {}
-                    ledger.webView.loadHTMLString("", baseURL: nil)
+                    ledger.closePage()
                     cleanExport()
                 }
             } header: { Text(ledger.isImport ? "本地文件导入" : "前台只读同步") }
@@ -219,7 +269,7 @@ struct PurchaseLedgerView: View {
                     Toggle("我确认当前网页授权账号", isOn: $ledger.confirmed).disabled(!ledger.ready || ledger.running).padding(.horizontal)
                     Text(ledger.status).font(.caption).padding(.horizontal)
                     HStack {
-                        Button("重新加载页面") { ledger.webView.reload() }.disabled(ledger.running)
+                        Button("重新加载页面") { ledger.reload() }.disabled(!ledger.rulesReady || ledger.running)
                         Spacer()
                         if ledger.running { Button("取消") { ledger.cancel() } }
                         else { Button("同步") { ledger.sync() }.disabled(!ledger.ready || !ledger.confirmed || !ledger.hasLabel) }

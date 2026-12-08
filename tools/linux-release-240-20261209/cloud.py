@@ -78,6 +78,8 @@ elif sys.argv[1]=='compile':
  aa=W/'appleauth/source/vendor/AppleAuth';headers=aa/'Artifacts/apple_auth.xcframework/ios-arm64/Headers'
  common=[str(front),'-frontend','-target','arm64-apple-ios16.0','-sdk',str(SDK),'-resource-dir',str(resource),'-module-cache-path',str(cache),'-swift-version','5','-parse-as-library','-O','-whole-module-optimization','-I',str(mods),'-I',str(headers),'-I',str(SRC/'FairPlayCore/include'),'-Xcc','-Wno-deprecated-declarations']
  common+=[ '-load-plugin-executable',str(front.parent/'swift-builtin-macros')+'#SwiftMacros,ObservationMacros,FoundationMacros,TestingMacros','-enable-objc-interop','-Xllvm','-aarch64-use-tbi','-external-plugin-path',str(SDK/'usr/lib/swift/host/plugins')+'#'+str(SDK/'usr/bin/swift-plugin-server'),'-external-plugin-path',str(SDK/'usr/local/lib/swift/host/plugins')+'#'+str(SDK/'usr/bin/swift-plugin-server'),'-external-plugin-path','/Developer/usr/lib/swift/host/plugins#/Developer/usr/bin/swift-plugin-server','-external-plugin-path','/Developer/usr/local/lib/swift/host/plugins#/Developer/usr/bin/swift-plugin-server','-in-process-plugin-server-path',str(front.parent.parent/'lib/swift/host/libSwiftInProcPluginServer.so'),'-plugin-path',str(front.parent.parent/'lib/swift/host/plugins'),'-plugin-path',str(front.parent.parent/'local/lib/swift/host/plugins')]
+ from reuse_dependencies import reuse
+ reused_from,reuse_provenance=reuse(ROOT,OUT,W,artifact)
  manifest={}
  def compile(name,files):
   files=sorted(files);assert files
@@ -86,6 +88,11 @@ elif sys.argv[1]=='compile':
    dest=OUT/'compile-inputs'/name/f.relative_to(ROOT if f.is_relative_to(ROOT) else W);dest.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(f,dest)
   save(name+'-input-archive.json',[{'source':str(f),'artifact_path':str((Path('compile-inputs')/name/f.relative_to(ROOT if f.is_relative_to(ROOT) else W))),'bytes':f.stat().st_size,'sha256':sha(f)} for f in files])
   cmd=common+['-module-name',name,'-emit-module','-emit-module-path',str(mods/(name+'.swiftmodule')),'-c']+list(map(str,files))+['-o',str(objs/(name+'.o'))]
+  if name!='iPadn':
+   original=json.loads((reused_from/('compile-'+name+'.command.json')).read_text());assert cmd==original,'not the identical verified dependency compiler contract'
+   save('compile-'+name+'.command.json',original)
+   save('compile-'+name+'.result.json',{'rc':0,'seconds':0,'executed_in_this_run':False,'reused_official_artifact':16192484384,'source_run':48115701948,'original_compile_result':reuse_provenance['modules'][name]['original_compile_result']})
+   print('REUSED_DEPENDENCY',name,flush=True);return
   run(cmd,'compile-'+name,1200)
  compile('AppleAuth',(aa/'Sources/AppleAuth').glob('*.swift'))
  compile('TestFlightKit',[p for p in (SRC/'TestFlightKit').rglob('*.swift') if p.name!='Package.swift'])

@@ -30,7 +30,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 tools/linux-release-240-20261209/cloud.py setup
-      - name: Real three Swift WMO dependencies and full new main Onone compile
+      - name: Verify same-environment pinned WMO modules and truly recompile final main Onone
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: python3 tools/linux-release-240-20261209/test_prepare_state.py && python3 tools/linux-release-240-20261209/cloud.py compile
       - name: Preserve commands inputs provenance and actual objects
         if: always()

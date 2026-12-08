@@ -1,11 +1,11 @@
 {
   "schema": "ipadn-release240-snapshot/v1",
   "version": "2.4.0(47)",
-  "utc": "2026-12-08T17:12:40.653610+00:00",
+  "utc": "2026-12-08T17:32:31.585727+00:00",
   "source_root": "/var/minis/shared/ipadn-audit/release-work/2.4.0-47/iPadn-iOS",
-  "manifest_sha256": "a5181febb10fa3c1a838a59be7a1bf1b3d4d1f21eb4816889e7393bda6ab18ca",
+  "manifest_sha256": "a7de521b5f116694b786e6e84ffbf93ea48c62d144a7f74e0737b5468d50a396",
   "files": 322,
-  "bytes": 122576469,
+  "bytes": 122584429,
   "records": [
     {
       "path": "iPadn-iOS/.gitignore",
@@ -1227,9 +1227,9 @@
     },
     {
       "path": "iPadn-iOS/iPadn/Services/PurchaseLedger.swift",
-      "bytes": 16063,
-      "sha256": "5f2ce97e4a27cb03d760a7854663a6a1277e96825ac9620f86b5ab81f079ba21",
-      "blob": "31bc26579da24231254d3d98f1cbaee9ca3ff6fc",
+      "bytes": 19453,
+      "sha256": "b364714cc0b9c5309138c6c4cfdacb7116b033d66f07f2c05ce0beccfbed70aa",
+      "blob": "e19487eefdfc45158fd91669e517fc7872b7af55",
       "mode": "100644"
     },
     {
@@ -1563,9 +1563,9 @@
     },
     {
       "path": "iPadn-iOS/iPadn/Views/PurchaseLedgerView.swift",
-      "bytes": 15690,
-      "sha256": "516d1ad7ad2f815f2432566ba6293e0c82ad7b625c6663185ba2bf91c433ed80",
-      "blob": "36536640ec8bab1dbd6a92a2a55d3b70e012a9d3",
+      "bytes": 18741,
+      "sha256": "ca9ab4696d5edda684d6612777981ba22bffb48f11517fcd3ac13aa715ff2c42",
+      "blob": "63e74dcb9b43cf35f2c32b2f0d3cbaa93e7e4a5b",
       "mode": "100644"
     },
     {
@@ -1892,9 +1892,9 @@
     },
     {
       "path": "iPadn-iOS/iPadnTests/PurchaseLedgerTests.swift",
-      "bytes": 4329,
-      "sha256": "215634c26014b632caf9adc5876483a2275b9d6b3ab3baff4ec54bdb8ebe2007",
-      "blob": "2482edc85c3c57b410a03e988165320a227ec504",
+      "bytes": 5848,
+      "sha256": "3b41f9fa02787c2df0be9a916735f77af6d1d449ebe3973d9c43bb413522785c",
+      "blob": "c1b75020656115f2e715f6e2e8113a35a3611121",
       "mode": "100644"
     },
     {
