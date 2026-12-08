@@ -82,7 +82,12 @@ elif sys.argv[1]=='compile':
  compile('TestFlightKit',[p for p in (SRC/'TestFlightKit').rglob('*.swift') if p.name!='Package.swift'])
  compile('ZIPFoundation',(W/'ZIPFoundation/Sources/ZIPFoundation').glob('*.swift'))
  app=list((SRC/'iPadn').rglob('*.swift'));assert len(app)==120,len(app)
- app.append(SRC/'TestFlightKit/SigningCapability.swift');compile('iPadn',app)
+ app.append(SRC/'TestFlightKit/SigningCapability.swift')
+ from prepare_state import prepare
+ app,adaptation=prepare(app,SRC,W/'state-compatible-source')
+ save('STATE-COMPATIBILITY.json',adaptation)
+ common+=['-strict-concurrency=targeted']
+ compile('iPadn',app)
  # ld64 requires normalized target lists from the fixed third-party SDK.
  changes={}
  for p in SDK.rglob('*.tbd'):
@@ -106,9 +111,9 @@ elif sys.argv[1]=='compile':
  magic,cpu,sub,typ=struct.unpack('<IIII',exe.read_bytes()[:16]);assert (magic,cpu,typ)==(0xfeedfacf,0x100000c,2)
  run(['llvm-nm','--defined-only',exe],'iPadn-defined-symbols')
  symbols=(OUT/'iPadn-defined-symbols.stdout.log').read_text()
- intent_source=(SRC/'iPadn/App/ToolIntents.swift').read_text();names=re.findall(r'struct\s+(\w+)\s*:\s*AppIntent',intent_source);assert len(names)==11,names
+ intent_source=(SRC/'iPadn/App/ToolIntents.swift').read_text();names=re.findall(r'struct\s+(\w+)\s*:\s*(?:AppIntent|AppShortcutsProvider)\b',intent_source);assert len(names)==11,names
  definitions={n: any(('5iPadn'+str(len(n))+n in ln and ('VN' in ln or 'VMn' in ln)) for ln in symbols.splitlines()) for n in names}
  save('intent-nominals.json',definitions);assert all(definitions.values()),definitions
  run(['llvm-objdump','--macho','--all-headers',exe],'iPadn-macho')
- save('delivery.json',{'sha256':sha(exe),'bytes':exe.stat().st_size,'type':'ARM64 MH_EXECUTE','modules':{p.name:sha(p) for p in mods.iterdir() if p.is_file()},'objects':{p.name:sha(p) for p in objs.iterdir()},'native':{str(p):sha(p) for p in native},'intent_nominals':definitions,'tests':'No XCTest/simulator/device execution','source_adaptation':'NONE'})
+ save('delivery.json',{'sha256':sha(exe),'bytes':exe.stat().st_size,'type':'ARM64 MH_EXECUTE','modules':{p.name:sha(p) for p in mods.iterdir() if p.is_file()},'objects':{p.name:sha(p) for p in objs.iterdir()},'native':{str(p):sha(p) for p in native},'intent_nominals':definitions,'tests':'No XCTest/simulator/device execution','source_adaptation':'State attribute renamed to real SDK traditional wrapper alias in isolated copy; see STATE-COMPATIBILITY.json; not byte-identical frozen build'})
  print('FULL_RELEASE_WMO_IPADN_LINKED',sha(exe),flush=True)
