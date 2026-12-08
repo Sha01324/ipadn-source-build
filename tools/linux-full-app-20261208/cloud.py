@@ -86,7 +86,7 @@ elif sys.argv[1]=='compile':
  from prepare_state import prepare
  app,adaptation=prepare(app,SRC,W/'state-compatible-source')
  save('STATE-COMPATIBILITY.json',adaptation)
- common+=['-strict-concurrency=targeted']
+ common+=['-strict-concurrency=targeted','-enable-cross-import-overlays','-Rcross-import']
  compile('iPadn',app)
  # ld64 requires normalized target lists from the fixed third-party SDK.
  changes={}
