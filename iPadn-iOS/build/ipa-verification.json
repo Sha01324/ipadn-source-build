@@ -1,0 +1,43 @@
+{
+  "passed": true,
+  "lite": false,
+  "strict_oss": false,
+  "version": "2.3.8",
+  "build": "44",
+  "bundle_id": "app.local.iPadn",
+  "macho_build_versions": {
+    "Payload/iPadn.app/iPadn": [
+      {
+        "minos": "16.0.0",
+        "sdk": "27.2.0"
+      }
+    ],
+    "Payload/iPadn.app/PlugIns/iPadnLiveActivity.appex/iPadnLiveActivity": [
+      {
+        "minos": "16.0.0",
+        "sdk": "27.2.0"
+      }
+    ]
+  },
+  "high_refresh_rate": true,
+  "checks": [
+    "ZIP CRC integrity",
+    "iPadn identity",
+    "phone/pad primary and alternate icon metadata",
+    "vendored runtime SHA-256 (bijective)",
+    "secret and binary scan clean",
+    "third-party license notices (ZIPFoundation, RevealAnimations, SAPRuntime BSD/LGPL, AppleAuth/curl/libzip/LZFSE)",
+    "FairPlayCore C core linked",
+    "no provisioning profile or signing envelope",
+    "standard mode",
+    "Mach-O LC_BUILD_VERSION sdk >= 26.0",
+    "CADisableMinimumFrameDurationOnPhone=true",
+    "Mac PKG bridge linked",
+    "native installation linked"
+  ],
+  "not_run": [
+    "Apple authorization",
+    "real-device installation",
+    "launch animation"
+  ]
+}

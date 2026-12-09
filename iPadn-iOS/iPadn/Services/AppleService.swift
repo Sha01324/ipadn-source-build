@@ -1159,7 +1159,48 @@ final class AppleService: ObservableObject {
 
     struct CommerceHistoryResult: Sendable {
         let apps: [OwnedApp]
+        let ledgerInvoices: [PurchaseLedgerInvoice]
         let complete: Bool
+    }
+
+    /// Ledger requests never refresh credentials or enter TestFlight authentication.
+    func syncPurchaseLedger(
+        sinceYear: Int = 2008,
+        policy: CommerceSyncPolicy = CommerceSyncPolicy(),
+        report: CommerceSync.Report? = nil
+    ) async throws -> CommerceSyncProgress {
+        let account = try requireSignedInAccount()
+        let accountID = account.id
+        let currentYear = Calendar(identifier: .gregorian).component(.year, from: Date())
+        let startYear = max(2008, min(sinceYear, currentYear))
+        let years = Array((startYear...currentYear).reversed())
+        let storeFront = account.fullStoreFront.isEmpty ? account.storeFront : account.fullStoreFront
+        let sync = CommerceSync(policy: policy, report: report)
+        return try await sync.run(years: years) { [self] year, page in
+            try Task.checkCancellation()
+            return try await self.fetchLedgerPage(account: account, accountID: accountID,
+                storeFront: storeFront, year: year, page: page)
+        }
+    }
+
+    private func fetchLedgerPage(account: AppleAccount, accountID: String,
+                                 storeFront: String, year: Int, page: Int) async throws -> Data {
+        guard activeID == accountID else { throw CancellationError() }
+        let cookie = liveCookies[accountID] ?? account.cookie
+        let pod = commercePods[account.dsid] ?? CommercePurchaseHistory.pod(fromCookie: cookie) ?? ""
+        let result = try await Self.fetchCommercePage(year: year, page: page == 1 ? nil : page,
+            pod: pod, cookie: cookie, dsid: account.dsid, storeFront: storeFront,
+            passwordToken: account.passwordToken, requireCompletionFlag: true)
+        try Task.checkCancellation()
+        guard activeID == accountID else { throw CancellationError() }
+        if !result.pod.isEmpty { commercePods[account.dsid] = result.pod }
+        // Commit only response mutations against the latest shared snapshot. The
+        // returned whole-cookie string is based on the request-start snapshot and
+        // may be stale when historical years finish out of order.
+        let latestCookie = liveCookies[accountID] ?? account.cookie
+        let mergedCookie = result.cookieUpdates.applying(to: latestCookie)
+        if mergedCookie != latestCookie { liveCookies[accountID] = mergedCookie }
+        return result.data
     }
 
     /// Reads Apple's Commerce Purchase History (`/commerce/account/purchases`) year by year,
@@ -1169,13 +1210,14 @@ final class AppleService: ObservableObject {
         throughYear: Int? = nil,
         useCache: Bool = true,
         allowSessionRefresh: Bool = false,
+        requireTerminalPage: Bool = false,
         onYearProgress: (@Sendable (_ completedYears: Int, _ totalYears: Int) async -> Void)? = nil
     ) async throws -> CommerceHistoryResult {
         var account = try requireSignedInAccount()
         let currentYear = throughYear ?? Calendar(identifier: .gregorian).component(.year, from: Date())
         let startYear = max(2008, min(sinceYear, currentYear))
         let years = Array((startYear...currentYear).reversed())
-        guard !years.isEmpty else { return CommerceHistoryResult(apps: [], complete: true) }
+        guard !years.isEmpty else { return CommerceHistoryResult(apps: [], ledgerInvoices: [], complete: true) }
 
         var initialCookie = liveCookies[account.id] ?? account.cookie
         var initialPod = commercePods[account.dsid] ?? CommercePurchaseHistory.pod(fromCookie: initialCookie) ?? ""
@@ -1192,7 +1234,8 @@ final class AppleService: ObservableObject {
         do {
             firstPageFetch = try await Self.fetchCommerceYearFirstPage(
                 year: firstYear, pod: initialPod, cookie: initialCookie,
-                dsid: dsid, storeFront: storeFront, passwordToken: token
+                dsid: dsid, storeFront: storeFront, passwordToken: token,
+                requireTerminalPage: requireTerminalPage
             )
         } catch let status as HTTPStatusError where (status.code == 401 || status.code == 403) && allowSessionRefresh && !account.password.isEmpty {
             account = try await refresh(account, useCache: useCache)
@@ -1204,7 +1247,8 @@ final class AppleService: ObservableObject {
             token = account.passwordToken
             firstPageFetch = try await Self.fetchCommerceYearFirstPage(
                 year: firstYear, pod: initialPod, cookie: initialCookie,
-                dsid: dsid, storeFront: storeFront, passwordToken: token
+                dsid: dsid, storeFront: storeFront, passwordToken: token,
+                requireTerminalPage: requireTerminalPage
             )
         }
         guard activeID == accountID else { throw ToolError.message(AppText.text("账号已切换，请重新加载购买记录")) }
@@ -1214,8 +1258,10 @@ final class AppleService: ObservableObject {
         }
 
         var allApps = firstPageFetch.apps
-        let firstYearNeedsMore = !firstPageFetch.isComplete && firstPageFetch.newInvoiceCount > 0
-        var completed = firstYearNeedsMore ? 0 : 1
+        var allLedgerInvoices = firstPageFetch.ledgerInvoices
+        let firstYearNeedsMore = !firstPageFetch.isComplete && (requireTerminalPage || firstPageFetch.newInvoiceCount > 0)
+        var allComplete = firstYearNeedsMore || firstPageFetch.isComplete || (!requireTerminalPage && firstPageFetch.newInvoiceCount == 0)
+        var completed = firstPageFetch.isComplete ? 1 : 0
         if completed > 0 { await onYearProgress?(completed, years.count) }
 
         enum YearWork: Sendable {
@@ -1230,7 +1276,6 @@ final class AppleService: ObservableObject {
             workQueue.append(.fullYear(year))
         }
 
-        var allComplete = true
         if !workQueue.isEmpty {
             let settledPod = firstPageFetch.pod.isEmpty ? initialPod : firstPageFetch.pod
             let settledCookie = firstPageFetch.cookie.isEmpty ? initialCookie : firstPageFetch.cookie
@@ -1250,12 +1295,14 @@ final class AppleService: ObservableObject {
                             case .continueYear(let year, let seen):
                                 return .success(try await Self.fetchCommerceYearRemainingPages(
                                     year: year, seenOrderIDs: seen, pod: pod, cookie: cookie,
-                                    dsid: dsid, storeFront: storeFront, passwordToken: token
+                                    dsid: dsid, storeFront: storeFront, passwordToken: token,
+                                    requireTerminalPage: requireTerminalPage
                                 ))
                             case .fullYear(let year):
                                 return .success(try await Self.fetchCommerceYear(
                                     year: year, pod: pod, cookie: cookie,
-                                    dsid: dsid, storeFront: storeFront, passwordToken: token
+                                    dsid: dsid, storeFront: storeFront, passwordToken: token,
+                                    requireTerminalPage: requireTerminalPage
                                 ))
                             }
                         } catch {
@@ -1275,6 +1322,8 @@ final class AppleService: ObservableObject {
                     switch result {
                     case .success(let outcome):
                         allApps.append(contentsOf: outcome.apps)
+                        allLedgerInvoices.append(contentsOf: outcome.ledgerInvoices)
+                        allComplete = allComplete && outcome.complete
                         if outcome.podChanged, !outcome.pod.isEmpty { latestPod = outcome.pod }
                         if outcome.cookieChanged, !outcome.cookie.isEmpty { latestCookie = outcome.cookie }
                     case .failure(let error):
@@ -1295,21 +1344,22 @@ final class AppleService: ObservableObject {
             }
             try Task.checkCancellation()
             guard activeID == accountID else { throw ToolError.message(AppText.text("账号已切换，请重新加载购买记录")) }
-            if failedYears == workQueue.count, allApps.isEmpty, let lastYearError {
+            if failedYears == workQueue.count, allApps.isEmpty, allLedgerInvoices.isEmpty, let lastYearError {
                 throw lastYearError
             }
-            allComplete = (failedYears == 0)
+            allComplete = allComplete && failedYears == 0
             if !latestPod.isEmpty { commercePods[dsid] = latestPod }
             if latestCookie != initialCookie, !latestCookie.isEmpty {
                 liveCookies[accountID] = latestCookie
             }
         }
         saveLiveCookies()
-        return CommerceHistoryResult(apps: allApps, complete: allComplete)
+        return CommerceHistoryResult(apps: allApps, ledgerInvoices: CommercePurchaseHistory.mergeLedgerInvoices(allLedgerInvoices), complete: allComplete)
     }
 
     private struct CommerceFirstPageOutcome: Sendable {
         let apps: [OwnedApp]
+        let ledgerInvoices: [PurchaseLedgerInvoice]
         let isComplete: Bool
         let newInvoiceCount: Int
         let seenOrderIDs: Set<String>
@@ -1319,10 +1369,12 @@ final class AppleService: ObservableObject {
 
     private struct CommerceYearOutcome: Sendable {
         let apps: [OwnedApp]
+        let ledgerInvoices: [PurchaseLedgerInvoice]
         let pod: String
         let cookie: String
         let podChanged: Bool
         let cookieChanged: Bool
+        let complete: Bool
     }
 
     nonisolated private static func commerceURL(pod: String, page: Int?, range: String) -> URL? {
@@ -1383,11 +1435,12 @@ final class AppleService: ObservableObject {
 
     nonisolated private static func fetchCommercePage(
         year: Int, page: Int?, pod initialPod: String, cookie initialCookie: String,
-        dsid: String, storeFront: String, passwordToken: String
-    ) async throws -> (data: Data, pod: String, cookie: String) {
+        dsid: String, storeFront: String, passwordToken: String, requireCompletionFlag: Bool = false
+    ) async throws -> (data: Data, pod: String, cookie: String, cookieUpdates: LedgerCookieUpdates) {
         let range = "\(year)-all"
         var pod = initialPod
         var cookie = initialCookie
+        var cookieUpdates = LedgerCookieUpdates()
 
         guard var currentURL = commerceURL(pod: pod, page: page, range: range) else {
             throw ToolError.message(AppText.text("链接无效"))
@@ -1443,6 +1496,7 @@ final class AppleService: ObservableObject {
 
         var (data, http) = responsePair
         cookie = absorbResponseCookies(from: http, into: cookie)
+        cookieUpdates.absorb(http)
         pod = capturePod(from: http, current: pod)
 
         // Follow up to 4 302 hops verbatim so Apple's `mzcprh=1` + `itspod` handshake succeeds.
@@ -1459,6 +1513,7 @@ final class AppleService: ObservableObject {
             currentURL = next
             (data, http) = try await send(next)
             cookie = absorbResponseCookies(from: http, into: cookie)
+            cookieUpdates.absorb(http)
             pod = capturePod(from: http, current: pod)
         }
 
@@ -1479,21 +1534,24 @@ final class AppleService: ObservableObject {
             RequestFailureLog.record(currentURL, status: http.statusCode, stage: "commerce-purchases")
             throw HTTPStatusError(code: http.statusCode)
         }
-        return (data, pod, cookie)
+        return (data, pod, cookie, cookieUpdates)
     }
 
     nonisolated private static func fetchCommerceYearFirstPage(
         year: Int, pod initialPod: String, cookie initialCookie: String,
-        dsid: String, storeFront: String, passwordToken: String
+        dsid: String, storeFront: String, passwordToken: String, requireTerminalPage: Bool
     ) async throws -> CommerceFirstPageOutcome {
         var seenOrderIDs = Set<String>()
         let initial = try await fetchCommercePage(
             year: year, page: nil, pod: initialPod, cookie: initialCookie,
-            dsid: dsid, storeFront: storeFront, passwordToken: passwordToken
+            dsid: dsid, storeFront: storeFront, passwordToken: passwordToken,
+            requireCompletionFlag: requireTerminalPage
         )
-        let firstPage = try CommercePurchaseHistory.parsePage(initial.data, seenOrderIDs: &seenOrderIDs)
+        let firstPage = try CommercePurchaseHistory.parsePage(initial.data, seenOrderIDs: &seenOrderIDs,
+            requireCompletionFlag: requireTerminalPage)
         return CommerceFirstPageOutcome(
             apps: firstPage.apps,
+            ledgerInvoices: firstPage.ledgerInvoices,
             isComplete: firstPage.isComplete,
             newInvoiceCount: firstPage.newInvoiceCount,
             seenOrderIDs: seenOrderIDs,
@@ -1505,51 +1563,66 @@ final class AppleService: ObservableObject {
     nonisolated private static func fetchCommerceYearRemainingPages(
         year: Int, seenOrderIDs initialSeen: Set<String>,
         pod initialPod: String, cookie initialCookie: String,
-        dsid: String, storeFront: String, passwordToken: String
+        dsid: String, storeFront: String, passwordToken: String, requireTerminalPage: Bool
     ) async throws -> CommerceYearOutcome {
         var pod = initialPod
         var cookie = initialCookie
         var apps: [OwnedApp] = []
+        var ledgerInvoices: [PurchaseLedgerInvoice] = []
         var seenOrderIDs = initialSeen
+        var lastPageData: Data?
+        var complete = false
         for page in 2...1000 {
             try Task.checkCancellation()
             let fetched = try await fetchCommercePage(
                 year: year, page: page, pod: pod, cookie: cookie,
-                dsid: dsid, storeFront: storeFront, passwordToken: passwordToken
+                dsid: dsid, storeFront: storeFront, passwordToken: passwordToken,
+                requireCompletionFlag: requireTerminalPage
             )
             pod = fetched.pod
             cookie = fetched.cookie
-            let parsed = try CommercePurchaseHistory.parsePage(fetched.data, seenOrderIDs: &seenOrderIDs)
+            if requireTerminalPage, fetched.data == lastPageData { break }
+            lastPageData = fetched.data
+            let parsed = try CommercePurchaseHistory.parsePage(fetched.data, seenOrderIDs: &seenOrderIDs,
+                requireCompletionFlag: requireTerminalPage)
             apps.append(contentsOf: parsed.apps)
-            if parsed.isComplete || parsed.newInvoiceCount == 0 { break }
+            ledgerInvoices.append(contentsOf: parsed.ledgerInvoices)
+            if parsed.isComplete || (!requireTerminalPage && parsed.newInvoiceCount == 0) {
+                complete = true
+                break
+            }
         }
         return CommerceYearOutcome(
-            apps: apps, pod: pod, cookie: cookie,
-            podChanged: pod != initialPod, cookieChanged: cookie != initialCookie
+            apps: apps, ledgerInvoices: ledgerInvoices, pod: pod, cookie: cookie,
+            podChanged: pod != initialPod, cookieChanged: cookie != initialCookie, complete: complete
         )
     }
 
     nonisolated private static func fetchCommerceYear(
         year: Int, pod initialPod: String, cookie initialCookie: String,
-        dsid: String, storeFront: String, passwordToken: String
+        dsid: String, storeFront: String, passwordToken: String, requireTerminalPage: Bool
     ) async throws -> CommerceYearOutcome {
         let first = try await fetchCommerceYearFirstPage(
             year: year, pod: initialPod, cookie: initialCookie,
-            dsid: dsid, storeFront: storeFront, passwordToken: passwordToken
+            dsid: dsid, storeFront: storeFront, passwordToken: passwordToken,
+            requireTerminalPage: requireTerminalPage
         )
-        guard !first.isComplete && first.newInvoiceCount > 0 else {
+        guard !first.isComplete else {
             return CommerceYearOutcome(
-                apps: first.apps, pod: first.pod, cookie: first.cookie,
-                podChanged: first.pod != initialPod, cookieChanged: first.cookie != initialCookie
+                apps: first.apps, ledgerInvoices: first.ledgerInvoices, pod: first.pod, cookie: first.cookie,
+                podChanged: first.pod != initialPod, cookieChanged: first.cookie != initialCookie, complete: true
             )
         }
         let rest = try await fetchCommerceYearRemainingPages(
             year: year, seenOrderIDs: first.seenOrderIDs, pod: first.pod, cookie: first.cookie,
-            dsid: dsid, storeFront: storeFront, passwordToken: passwordToken
+            dsid: dsid, storeFront: storeFront, passwordToken: passwordToken,
+            requireTerminalPage: requireTerminalPage
         )
         return CommerceYearOutcome(
-            apps: first.apps + rest.apps, pod: rest.pod, cookie: rest.cookie,
-            podChanged: rest.pod != initialPod, cookieChanged: rest.cookie != initialCookie
+            apps: first.apps + rest.apps, ledgerInvoices: first.ledgerInvoices + rest.ledgerInvoices,
+            pod: rest.pod, cookie: rest.cookie,
+            podChanged: rest.pod != initialPod, cookieChanged: rest.cookie != initialCookie,
+            complete: rest.complete
         )
     }
 
