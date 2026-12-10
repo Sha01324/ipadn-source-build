@@ -17,6 +17,13 @@ struct DecryptDetailView: View {
     @State private var deletion: String?
     @State private var unverifiedExport: PackageFilePresentation.Kind?
 
+    init(recordID: UUID, retry: (() -> Void)? = nil, presentation: FairPlayPresentation = .shared) {
+        self.recordID = recordID
+        self.retry = retry
+        _ui = ObservedObject(wrappedValue: presentation)
+        _records = ObservedObject(wrappedValue: presentation.records)
+    }
+
     private var record: DecryptRecord? { records.records.first { $0.id == recordID } }
     private var live: Bool { service.activeRecordID == recordID && service.isRunning }
 
@@ -36,6 +43,7 @@ struct DecryptDetailView: View {
                     NavigationLink(value: PackageRoute.log(record.id)) {
                         Label("技术日志与详情", systemImage: "text.alignleft")
                     }
+                    .accessibilityIdentifier("decrypt-result.log")
                     NavigationLink(value: PackageRoute.help) {
                         Label("使用说明与兼容性", systemImage: "questionmark.circle")
                     }

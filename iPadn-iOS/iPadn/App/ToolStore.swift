@@ -376,6 +376,8 @@ final class ToolStore: ObservableObject {
     @Published private(set) var owned: [OwnedApp] = []
     @Published private(set) var ownedLoading = false
     @Published private(set) var ownedHistoryProgress: (done: Int, total: Int)?
+    @Published private(set) var ownedHistoryDetail: AppleService.CommerceHistoryProgress?
+    @Published private(set) var ownedSyncStage: String?
     private var ownedHistoryState: [String: OwnedHistorySyncState] = [:]
     struct ErrorAction {
         let title: String
@@ -2420,8 +2422,12 @@ final class ToolStore: ObservableObject {
 
     /// The purchase list as a CSV file for sharing.
     func exportOwned() throws -> URL {
+        guard let account = apple.active else { throw ToolError.message(AppText.text("请先在账号页登录")) }
+        let invoices: [PurchaseLedgerInvoice]
+        do { invoices = try CommerceSync.savedInvoices(accountID: account.id) }
+        catch let error as CommerceSyncStop { throw ToolError.message(error.text) }
         let downloaded = Set(downloads.jobs.filter { $0.status == .completed }.map(\.app.id))
-        let text = PurchaseExport.csv(owned, listed: ownedListed, downloaded: downloaded)
+        let text = PurchaseExport.csv(owned, listed: ownedListed, downloaded: downloaded, invoices: invoices)
         let stamp = Date().formatted(.iso8601.year().month().day())
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(AppText.text("iPadn-已购项目-\(stamp)") + ".csv")
         // A byte-order mark lets spreadsheet apps read the Chinese text.
@@ -2621,6 +2627,8 @@ final class ToolStore: ObservableObject {
         ownedRefreshToken = UUID()
         ownedLoading = false
         ownedHistoryProgress = nil
+        ownedHistoryDetail = nil
+        ownedSyncStage = nil
     }
 
     func refreshOwned(fullHistory: Bool = false) async {
@@ -2649,10 +2657,15 @@ final class ToolStore: ObservableObject {
         // An earlier error stays until this sync settles, instead of
         // disappearing and coming back.
         ownedLoading = true
+        ownedHistoryProgress = nil
+        ownedHistoryDetail = nil
+        ownedSyncStage = "读取已购列表"
         defer {
             if ownedRefreshToken == token {
                 ownedLoading = false
                 ownedHistoryProgress = nil
+                ownedHistoryDetail = nil
+                ownedSyncStage = nil
                 ownedRefreshTask = nil
             }
         }
@@ -2689,6 +2702,7 @@ final class ToolStore: ObservableObject {
             owned = mergedInitial
             if ownedStorageError == nil {
                 var snapshot = ownedByAccount; snapshot[id] = mergedInitial
+                ownedSyncStage = "保存已购列表"
                 try await saveCache(snapshot, filename: LocalResources.ownedFilename)
                 guard ownedRefreshToken == token, accountRemoving == nil,
                       apple.accounts.contains(where: { $0.id == id }) else { return }
@@ -2714,9 +2728,8 @@ final class ToolStore: ObservableObject {
             sinceYear = max(2008, min(currentYear, priorState?.lastSyncedYear ?? currentYear))
         }
         let totalYears = max(1, currentYear - sinceYear + 1)
-        if totalYears > 1 {
-            ownedHistoryProgress = (0, totalYears)
-        }
+        ownedSyncStage = "读取历史购买记录"
+        ownedHistoryProgress = (0, totalYears)
         do {
             // Never trigger silent password-only `refresh(account)` during background
             // account switches (`fullHistory == false`): Apple's `login(code: "")` pushes
@@ -2725,11 +2738,16 @@ final class ToolStore: ObservableObject {
                 sinceYear: sinceYear,
                 throughYear: currentYear,
                 useCache: settings.useSignerCache,
-                allowSessionRefresh: fullHistory
+                allowSessionRefresh: fullHistory,
+                onPageProgress: { [weak self] progress in
+                    guard let self, self.ownedRefreshToken == token, self.apple.activeID == id,
+                          progress.sequence > (self.ownedHistoryDetail?.sequence ?? -1) else { return }
+                    self.ownedHistoryDetail = progress
+                }
             ) { [weak self] done, total in
                 await MainActor.run {
                     guard let self, self.ownedRefreshToken == token, self.apple.activeID == id else { return }
-                    if total > 1 { self.ownedHistoryProgress = (done, total) }
+                    self.ownedHistoryProgress = (max(self.ownedHistoryProgress?.done ?? 0, done), total)
                 }
             }
             try Task.checkCancellation()
@@ -2746,6 +2764,8 @@ final class ToolStore: ObservableObject {
             owned = merged
             guard ownedStorageError == nil else { ownedError = ownedStorageError; return }
             var snapshot = ownedByAccount; snapshot[id] = merged
+            ownedSyncStage = "保存历史购买记录"
+            ownedHistoryDetail = nil
             try await saveCache(snapshot, filename: LocalResources.ownedFilename)
             guard ownedRefreshToken == token, accountRemoving == nil,
                   apple.accounts.contains(where: { $0.id == id }) else { return }

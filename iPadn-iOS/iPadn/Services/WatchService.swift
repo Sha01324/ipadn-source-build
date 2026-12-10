@@ -147,23 +147,61 @@ enum WatchService {
 }
 
 enum PurchaseExport {
-    /// One row per purchase: name, IDs, version, purchase date, store status, downloaded.
-    static func csv(_ apps: [OwnedApp], listed: [String: Bool], downloaded: Set<String>, locale: Locale = AppText.locale) -> String {
+    /// Caller supplies only the current account's saved Commerce ledger, never the independent RAP import.
+    static func csv(_ apps: [OwnedApp], listed: [String: Bool], downloaded: Set<String>,
+                    locale: Locale = AppText.locale, invoices: [PurchaseLedgerInvoice] = []) -> String {
         var rows = [[AppText.text("名称", in: locale), AppText.text("App ID", in: locale), AppText.text("Bundle ID", in: locale),
                      AppText.text("版本", in: locale), AppText.text("购买日期", in: locale), AppText.text("商店状态", in: locale),
                      AppText.text("已下载", in: locale)]]
-        let date = Date.FormatStyle().year().month(.twoDigits).day(.twoDigits)
+        // Keep the original seven-column format for callers without saved ledger invoices.
+        if !invoices.isEmpty {
+            rows[0] += [AppText.text("关联状态", in: locale), AppText.text("内购商品名", in: locale),
+                        AppText.text("订单号", in: locale), AppText.text("明细日期原文", in: locale),
+                        AppText.text("金额原文", in: locale), AppText.text("类型", in: locale),
+                        AppText.text("订阅历史描述（非当前权益）", in: locale),
+                        AppText.text("账单行标识", in: locale), AppText.text("父 App ID（已验证）", in: locale)]
+        }
+        typealias Detail = (invoice: PurchaseLedgerInvoice, line: PurchaseLedgerLine)
+        let appIDs = Set(apps.map(\.id))
+        var linked: [String: [Detail]] = [:]
+        var unlinked: [Detail] = []
+        for invoice in CommercePurchaseHistory.mergeLedgerInvoices(invoices) {
+            for line in invoice.lines {
+                let detail = (invoice: invoice, line: line)
+                if let parent = line.parentAppID, !parent.isEmpty,
+                   parent.allSatisfy({ $0.isASCII && $0.isNumber }), appIDs.contains(parent) {
+                    linked[parent, default: []].append(detail)
+                } else { unlinked.append(detail) }
+            }
+        }
+        func fields(_ detail: Detail, associated: Bool) -> [String] {
+            [AppText.text(associated ? "已关联" : "未关联", in: locale), detail.line.name,
+             detail.invoice.order ?? "", detail.line.date ?? "", detail.line.amount ?? "", detail.line.kind ?? "",
+             detail.line.subscription ?? "", detail.line.id, detail.line.parentAppID ?? ""]
+        }
+        var date = Date.FormatStyle().year().month(.twoDigits).day(.twoDigits).locale(locale)
+        date.timeZone = TimeZone(secondsFromGMT: 0)!
         for app in apps {
             let status = listed[app.id].map { $0 ? AppText.text("在售", in: locale) : AppText.text("已下架", in: locale) } ?? AppText.text("未检查", in: locale)
-            rows.append([app.name, app.id, app.bundleID, app.version, app.purchaseDate.map { $0.formatted(date) } ?? "",
-                         status, downloaded.contains(app.id) ? AppText.text("是", in: locale) : AppText.text("否", in: locale)])
+            let appFields = [app.name, app.id, app.bundleID, app.version, app.purchaseDate.map { $0.formatted(date) } ?? "",
+                             status, downloaded.contains(app.id) ? AppText.text("是", in: locale) : AppText.text("否", in: locale)]
+            if invoices.isEmpty {
+                rows.append(appFields)
+            } else if let details = linked[app.id], !details.isEmpty {
+                for detail in details { rows.append(appFields + fields(detail, associated: true)) }
+            } else {
+                rows.append(appFields + [AppText.text("无已关联内购", in: locale)] + Array(repeating: "", count: 8))
+            }
         }
+        for detail in unlinked { rows.append(Array(repeating: "", count: 7) + fields(detail, associated: false)) }
         return rows.map { $0.map(field).joined(separator: ",") }.joined(separator: "\r\n") + "\r\n"
     }
 
-    /// Quoted when it holds a comma, quote or line break; quotes doubled.
+    /// Formula protection precedes RFC4180 escaping, including leading whitespace/control characters.
     static func field(_ value: String) -> String {
-        guard value.contains(where: { $0 == "," || $0 == "\"" || $0.isNewline }) else { return value }
-        return "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        let probe = value.drop(while: { $0.isWhitespace || $0.unicodeScalars.allSatisfy { $0.value < 32 } })
+        let safe = probe.first.map { "=+-@".contains($0) } == true ? "'" + value : value
+        guard safe.contains(where: { $0 == "," || $0 == "\"" || $0.isNewline }) else { return safe }
+        return "\"" + safe.replacingOccurrences(of: "\"", with: "\"\"") + "\""
     }
 }
