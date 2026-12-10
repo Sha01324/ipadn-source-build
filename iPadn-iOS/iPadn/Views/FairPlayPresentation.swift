@@ -1,6 +1,16 @@
 import SwiftUI
 import Combine
 
+enum DecryptDuplicatePolicy {
+    static func matches(_ record: DecryptRecord, sourcePath: String, sourceIdentity: String,
+                        hasVerifiedOutput: Bool) -> Bool {
+        hasVerifiedOutput
+            && DecryptOutcomeStyle(record) == .success
+            && record.sourcePath == sourcePath
+            && record.sourceIdentity == sourceIdentity
+    }
+}
+
 enum PackageRoute: Hashable {
     case source(UUID), record(UUID), file(URL), unlinked(URL), history, options, help, log(UUID)
 }
@@ -208,6 +218,10 @@ final class FairPlayPresentation: ObservableObject {
             if !automatic { message = AppText.text("这份 IPA 未加密，可以直接保存或分享原始文件。") }
             return
         }
+        if let record = matchingSuccessfulOutput(for: url) {
+            navigate(.record(record.id))
+            return
+        }
         let collisions = collisionURLs(source: url)
         if !collisions.isEmpty {
             // Automatic operation NEVER implicitly accepts replacement.
@@ -261,6 +275,7 @@ final class FairPlayPresentation: ObservableObject {
                 record.bundleID = job?.app.bundleID ?? meta?.bundleID ?? tfBundleID
                 record.version = job?.app.version ?? meta?.version ?? tfVersion
                 record.detection = detections[url]
+                record.sourceIdentity = signature(url)
             }
             Task.detached(priority: .utility) { [url, id, fallbackIcon] in
                 let png: Data?
@@ -282,6 +297,24 @@ final class FairPlayPresentation: ObservableObject {
         }
     }
 
+    private func matchingSuccessfulOutput(for url: URL) -> DecryptRecord? {
+        let sourcePath = FairPlayEnvironment.sourceKey(url)
+        let sourceIdentity = signature(url)
+        return records.records.first { record in
+            let output = currentOutput(record)
+            let hasVerifiedOutput = output.map { file in
+                guard FileManager.default.fileExists(atPath: file.path), let identity = record.outputIdentity else { return false }
+                return PackageOutputPolicy.matches(identity, url: file)
+            } ?? false
+            return DecryptDuplicatePolicy.matches(
+                record,
+                sourcePath: sourcePath,
+                sourceIdentity: sourceIdentity,
+                hasVerifiedOutput: hasVerifiedOutput
+            )
+        }
+    }
+
     enum StandaloneDecryptOutcome {
         case started(UUID)
         case unavailable(String)
@@ -300,6 +333,7 @@ final class FairPlayPresentation: ObservableObject {
         guard FileManager.default.fileExists(atPath: url.path) else {
             return .unavailable(AppText.text("原始 IPA 已不存在，请重新导入。"))
         }
+        if let record = matchingSuccessfulOutput(for: url) { return .started(record.id) }
         if service.isRunning {
             if let activeID = service.activeRecordID,
                let active = records.records.first(where: { $0.id == activeID }),
@@ -349,6 +383,7 @@ final class FairPlayPresentation: ObservableObject {
             record.bundleID = job?.app.bundleID ?? meta?.bundleID ?? tfBundleID
             record.version = job?.app.version ?? meta?.version ?? tfVersion
             record.detection = detections[url]
+            record.sourceIdentity = signature(url)
         }
         Task.detached(priority: .utility) { [url, id, fallbackIcon] in
             let png: Data?

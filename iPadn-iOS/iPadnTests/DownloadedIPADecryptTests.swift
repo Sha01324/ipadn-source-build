@@ -173,4 +173,20 @@ final class DownloadedIPADecryptTests: XCTestCase {
         try FileManager.default.createDirectory(at: badDestination, withIntermediateDirectories: true)
         XCTAssertThrowsError(try FairPlayDecryptor.unpack(Archive(url: corrupt, accessMode: .read), to: badDestination, limit: 100, isCancelled: { false }))
     }
+
+    func testDuplicateDecryptGateRequiresSameSourceAndVerifiedSuccessfulOutput() {
+        var record = DecryptRecord(sourceName: "app.ipa", sourceBytes: 10, appName: "App")
+        record.sourcePath = "Downloads/app.ipa"
+        record.sourceIdentity = "app.ipa#10#1#file-A"
+        record.state = .finished
+        record.verification = .clean
+        record.counts.decrypted = 1
+
+        XCTAssertTrue(DecryptDuplicatePolicy.matches(record, sourcePath: "Downloads/app.ipa", sourceIdentity: "app.ipa#10#1#file-A", hasVerifiedOutput: true))
+        XCTAssertFalse(DecryptDuplicatePolicy.matches(record, sourcePath: "Downloads/app.ipa", sourceIdentity: "app.ipa#10#2#file-A", hasVerifiedOutput: true))
+        XCTAssertFalse(DecryptDuplicatePolicy.matches(record, sourcePath: "Downloads/app.ipa", sourceIdentity: "app.ipa#10#1#file-A", hasVerifiedOutput: false))
+        XCTAssertFalse(DecryptDuplicatePolicy.matches(record, sourcePath: "other/app.ipa", sourceIdentity: "app.ipa#10#1#file-A", hasVerifiedOutput: true))
+        record.verification = .partial
+        XCTAssertFalse(DecryptDuplicatePolicy.matches(record, sourcePath: "Downloads/app.ipa", sourceIdentity: "app.ipa#10#1#file-A", hasVerifiedOutput: true))
+    }
 }
