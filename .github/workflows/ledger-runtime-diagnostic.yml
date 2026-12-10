@@ -1,0 +1,32 @@
+name: Ledger same-binary native runtime diagnosis
+on:
+  push:
+    branches: [diagnostics/ledger-test-runtime-20261211]
+permissions:
+  contents: read
+jobs:
+  runtime-only:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify payload and extract identical static binaries
+        shell: bash
+        run: |
+          cat payload.part-* > payload.tar.gz
+          echo '3d5806320a092c91127247c20f56af6692ad810d34e2e39fcb2f2858e53eb6aa  payload.tar.gz' | sha256sum -c -
+          mkdir diagnostic
+          tar -xzf payload.tar.gz -C diagnostic
+      - name: Run original 30 methods and native timer controls
+        run: python3 diagnostic/run_native.py
+      - name: Preserve real logs and result even on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ledger-runtime-exact-binary
+          path: |
+            diagnostic/results/
+            diagnostic/manifest.json
+            diagnostic/compile-receipt.json
+          if-no-files-found: error
+          retention-days: 7
