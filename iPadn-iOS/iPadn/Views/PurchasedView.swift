@@ -97,6 +97,33 @@ struct PurchasedView: View {
             if !result.failures.isEmpty { store.errorMessage = result.failures.joined(separator: "\n") }
         }
     }
+    private var ownedSyncProgress: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                ProgressView().controlSize(.small)
+                Text(store.ownedSyncStage ?? "读取购买记录")
+                Spacer(minLength: 8)
+                Button("取消") { store.cancelOwnedRefresh() }
+                    .fontWeight(.medium).buttonStyle(.borderless)
+            }
+            if let progress = store.ownedHistoryProgress {
+                Text("已处理 \(progress.done)/\(progress.total) 年")
+            }
+            if let detail = store.ownedHistoryDetail {
+                Text("已读取 \(detail.pagesRead) 页，已确认 \(detail.completedYears)/\(detail.totalYears) 年")
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    ForEach(detail.requests, id: \.id) { request in
+                        let elapsed = max(0, Int(context.date.timeIntervalSince(request.started)))
+                        Text("\(request.year) 年 · 第 \(request.page) 页 · 请求中 \(elapsed) 秒")
+                            .monospacedDigit()
+                    }
+                }
+            }
+        }
+        .font(.footnote).foregroundStyle(.secondary)
+        .accessibilityIdentifier("purchased.sync-progress")
+    }
+
     var body: some View {
         let visible = apple.active != nil ? filtered : []
         List {
@@ -106,9 +133,12 @@ struct PurchasedView: View {
                         Button("同步完整购买历史", systemImage: "clock.arrow.circlepath") {
                             Task { await store.refreshOwned(fullHistory: true) }
                         }
-                        .disabled(store.ownedLoading)
+                        .disabled(apple.active == nil || store.ownedLoading)
                         Button("找出已下架的应用", systemImage: "archivebox") { findDelisted() }
                             .disabled(store.owned.isEmpty || store.checkingListings)
+                        NavigationLink { PurchaseLedgerView() } label: {
+                            Label("内购与订阅账单", systemImage: "doc.text")
+                        }
                         Button("导出为表格", systemImage: "tablecells") { export() }
                             .disabled(store.owned.isEmpty)
                     } label: {
@@ -120,7 +150,7 @@ struct PurchasedView: View {
                         .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Circle())
                     }
-                    .disabled(apple.active == nil || selecting)
+                    .disabled(selecting)
                     .accessibilityLabel("更多操作")
                     .accessibilityIdentifier("purchased.more")
                 }
@@ -140,19 +170,8 @@ struct PurchasedView: View {
                 .listRowBackground(Color.clear).listRowSeparator(.hidden)
                 .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                 if let error = store.ownedError { Section { InlineIssue(message: error) { Task { await store.refreshOwned() } } } }
-                if let progress = store.ownedHistoryProgress, !store.owned.isEmpty {
-                    Section {
-                        HStack(spacing: 10) {
-                            ProgressView().controlSize(.small)
-                            Text("正在补全历史购买记录（\(progress.done)/\(progress.total)）…")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                            Spacer(minLength: 8)
-                            Button("取消") { store.cancelOwnedRefresh() }
-                                .font(.footnote.weight(.medium))
-                                .buttonStyle(.borderless)
-                        }
-                    }
+                if store.ownedSyncStage != nil {
+                    Section { ownedSyncProgress }
                 }
                 if delistedOnly {
                     Section {

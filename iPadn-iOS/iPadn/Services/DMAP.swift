@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 
 enum DMAP {
     struct Tag { let name: String; let payload: Data }
@@ -90,10 +91,29 @@ enum DMAP {
 /// responses so delisted, hidden, and sanctioned apps omitted from `MZPurchaseDaap`
 /// remain discoverable and downloadable alongside DMAP records.
 enum CommercePurchaseHistory {
+    /// Counts response occurrences, not unique orders or evidence of absent purchases.
+    struct PageDiagnostics: Codable, Sendable, Equatable {
+        var rawOrders: Int = 0
+        var rawItems: Int = 0
+        var appItems: Int = 0
+        var recognizedItems: Int = 0
+        var unknownKindItems: Int = 0
+        var missingOrderItems: Int = 0
+        var missingNameItems: Int = 0
+        var emptyOrders: Int = 0
+
+        // Only fixed labels and counters may enter a diagnostic report.
+        var summary: String {
+            "解析统计：原始订单 \(rawOrders)，原始明细 \(rawItems)，普通 App \(appItems)，已识别内购 \(recognizedItems)，未识别类型 \(unknownKindItems)，缺订单号 \(missingOrderItems)，缺名称 \(missingNameItems)，空订单 \(emptyOrders)"
+        }
+    }
+
     struct PageResult: Sendable {
         let apps: [OwnedApp]
+        let ledgerInvoices: [PurchaseLedgerInvoice]
         let isComplete: Bool
         let newInvoiceCount: Int
+        var diagnostics = PageDiagnostics()
     }
 
     static func isAppKind(_ kind: String) -> Bool {
@@ -175,41 +195,154 @@ enum CommercePurchaseHistory {
         return nil
     }
 
-    static func parsePage(_ data: Data, seenOrderIDs: inout Set<String>) throws -> PageResult {
+    static func parsePage(_ data: Data, seenOrderIDs: inout Set<String>, requireCompletionFlag: Bool = false) throws -> PageResult {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let envelope = root["data"] as? [String: Any],
               let attributes = envelope["attributes"] as? [String: Any] else {
             throw ToolError.message(AppText.text("购买历史响应格式异常，请稍后重试"))
         }
-        let isComplete = ((attributes["is-complete"] ?? attributes["isComplete"]) as? Bool) ?? true
-        let purchases = (attributes["purchases"] as? [[String: Any]]) ?? []
+        let completionValue = attributes["is-complete"] ?? attributes["isComplete"]
+        let isComplete: Bool
+        if let number = completionValue as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
+            isComplete = number.boolValue
+        } else if requireCompletionFlag {
+            throw ToolError.message(AppText.text("购买历史分页状态缺失，请稍后重试"))
+        } else {
+            isComplete = true
+        }
+        guard let purchases = attributes["purchases"] as? [[String: Any]] else {
+            throw ToolError.message(AppText.text("购买历史响应格式异常，请稍后重试"))
+        }
         var apps: [OwnedApp] = []
+        var ledgerInvoices: [PurchaseLedgerInvoice] = []
         var addedInvoices = 0
+        var diagnostics = PageDiagnostics(rawOrders: purchases.count)
         func rawValueString(_ value: Any?) -> String {
-            if let s = value as? String { return s.trimmingCharacters(in: .whitespacesAndNewlines) }
+            if let s = value as? String, s.utf8.count <= 4096 { return s.trimmingCharacters(in: .whitespacesAndNewlines) }
             if let n = value as? NSNumber { return n.stringValue }
             return ""
         }
+        func displayText(_ value: Any?) -> String? {
+            guard let text = value as? String, !text.isEmpty, text.utf8.count <= 4096 else { return nil }
+            return text
+        }
         for invoice in purchases {
             let orderID = rawValueString(invoice["order-id"] ?? invoice["orderId"])
-            if !orderID.isEmpty, !seenOrderIDs.insert(orderID).inserted { continue }
-            addedInvoices += 1
-            let invoiceDate = rawValueString(invoice["invoice-date"] ?? invoice["invoiceDate"])
-            let items = (invoice["items"] as? [[String: Any]]) ?? []
-            for item in items {
+            let isNewOrder = orderID.isEmpty || seenOrderIDs.insert(orderID).inserted
+            if isNewOrder { addedInvoices += 1 }
+            let invoiceDate = displayText(invoice["invoice-date"] ?? invoice["invoiceDate"]) ?? ""
+            let items: [[String: Any]]
+            if let parsedItems = invoice["items"] as? [[String: Any]] {
+                items = parsedItems
+            } else if requireCompletionFlag {
+                throw ToolError.message(AppText.text("购买历史账单明细格式异常"))
+            } else {
+                items = []
+            }
+            diagnostics.rawItems += items.count
+            if items.isEmpty { diagnostics.emptyOrders += 1 }
+            var ledgerLines: [PurchaseLedgerLine] = []
+            var lineOccurrences: [String: Int] = [:]
+            for (index, item) in items.enumerated() {
                 let kind = rawValueString(item["kind"])
-                guard isAppKind(kind) else { continue }
+                if CommercePurchaseHistory.isAppKind(kind) {
+                    diagnostics.appItems += 1
+                    if isNewOrder {
+                        let rawID = rawValueString(item["item-id"] ?? item["itemId"])
+                        guard !rawID.isEmpty, rawID.allSatisfy({ $0.isASCII && $0.isNumber }) else { continue }
+                        let primaryName = rawValueString(item["item-name"] ?? item["itemName"])
+                        let fallbackName = rawValueString(item["item-title"] ?? item["itemTitle"])
+                        let name = primaryName.isEmpty ? fallbackName : primaryName
+                        let rawDate = rawValueString(item["purchase-date"] ?? item["purchaseDate"])
+                        let date = parseDate(rawDate.isEmpty ? invoiceDate : rawDate)
+                        apps.append(OwnedApp(id: rawID, bundleID: "", name: name, version: "", purchaseDate: date))
+                    }
+                    continue
+                }
+                let kindLower = kind.lowercased()
+                guard kindLower.contains("in-app purchase") || kindLower.contains("subscription") || kindLower == "iap" else {
+                    diagnostics.unknownKindItems += 1
+                    continue
+                }
+                guard !orderID.isEmpty else {
+                    diagnostics.missingOrderItems += 1
+                    continue
+                }
                 let rawID = rawValueString(item["item-id"] ?? item["itemId"])
-                guard !rawID.isEmpty, rawID.allSatisfy({ $0.isASCII && $0.isNumber }) else { continue }
                 let primaryName = rawValueString(item["item-name"] ?? item["itemName"])
                 let fallbackName = rawValueString(item["item-title"] ?? item["itemTitle"])
                 let name = primaryName.isEmpty ? fallbackName : primaryName
-                let rawDate = rawValueString(item["purchase-date"] ?? item["purchaseDate"])
-                let date = parseDate(rawDate.isEmpty ? invoiceDate : rawDate)
-                apps.append(OwnedApp(id: rawID, bundleID: "", name: name, version: "", purchaseDate: date))
+                guard !name.isEmpty else {
+                    diagnostics.missingNameItems += 1
+                    continue
+                }
+                diagnostics.recognizedItems += 1
+                let occurrence = (lineOccurrences[rawID] ?? 0) + 1
+                lineOccurrences[rawID] = occurrence
+                let lineID = rawID.isEmpty ? "\(orderID):item-\(index)" : "\(orderID):\(rawID)\(occurrence == 1 ? "" : ":\(occurrence)")"
+                ledgerLines.append(PurchaseLedgerLine(
+                    id: lineID, name: name,
+                    // A missing line date is not the invoice date. Keep only the supplied display text.
+                    date: displayText(item["purchase-date"] ?? item["purchaseDate"]),
+                    amount: nil, kind: kind,
+                    mediaType: nil, subscription: nil, isFree: nil, isCredit: nil
+                ))
+            }
+            if !ledgerLines.isEmpty {
+                ledgerInvoices.append(PurchaseLedgerInvoice(id: orderID, order: orderID,
+                    date: invoiceDate.isEmpty ? nil : invoiceDate, amount: nil, pending: nil, lines: ledgerLines))
             }
         }
-        return PageResult(apps: apps, isComplete: isComplete, newInvoiceCount: addedInvoices)
+        return PageResult(apps: apps, ledgerInvoices: ledgerInvoices, isComplete: isComplete, newInvoiceCount: addedInvoices, diagnostics: diagnostics)
+    }
+
+
+    static func mergeLedgerInvoices(_ invoices: [PurchaseLedgerInvoice]) -> [PurchaseLedgerInvoice] {
+        var result: [PurchaseLedgerInvoice] = []
+        var positions: [String: Int] = [:]
+        for invoice in invoices {
+            guard let position = positions[invoice.id] else {
+                positions[invoice.id] = result.count
+                result.append(invoice)
+                continue
+            }
+            var existing = result[position]
+            guard existing.order == invoice.order else {
+                var separate = invoice
+                var suffix = 2
+                while positions["\(invoice.id)#\(suffix)"] != nil { suffix += 1 }
+                separate = PurchaseLedgerInvoice(id: "\(invoice.id)#\(suffix)", order: invoice.order,
+                    date: invoice.date, amount: invoice.amount, pending: invoice.pending, lines: invoice.lines)
+                positions[separate.id] = result.count
+                result.append(separate)
+                continue
+            }
+            for line in invoice.lines {
+                if let index = existing.lines.firstIndex(where: { $0.id == line.id }) {
+                    guard existing.lines[index] == line else {
+                        let base = line.id
+                        if existing.lines.contains(where: {
+                            $0.id.hasPrefix(base + "#") && $0.name == line.name && $0.date == line.date &&
+                            $0.amount == line.amount && $0.kind == line.kind && $0.mediaType == line.mediaType &&
+                            $0.subscription == line.subscription && $0.isFree == line.isFree && $0.isCredit == line.isCredit &&
+                            $0.parentAppID == line.parentAppID
+                        }) { continue }
+                        var suffix = 2
+                        while existing.lines.contains(where: { $0.id == "\(base)#\(suffix)" }) { suffix += 1 }
+                        let separate = PurchaseLedgerLine(id: "\(base)#\(suffix)", name: line.name, date: line.date,
+                            amount: line.amount, kind: line.kind, mediaType: line.mediaType,
+                            subscription: line.subscription, isFree: line.isFree, isCredit: line.isCredit,
+                            parentAppID: line.parentAppID)
+                        existing.lines.append(separate)
+                        continue
+                    }
+                } else {
+                    existing.lines.append(line)
+                }
+            }
+            result[position] = existing
+        }
+        return result
     }
 
     static func pod(fromCookie cookie: String) -> String? {

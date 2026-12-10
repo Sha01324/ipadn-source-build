@@ -95,6 +95,8 @@ struct DecryptRecord: Codable, Identifiable, Sendable {
     var sourcePath: String? = nil
     var sourceName: String
     var sourceBytes: Int
+    /// File identity captured at start; older records remain eligible for retry.
+    var sourceIdentity: String? = nil
     var appName: String
     var bundleID: String?
     var version: String?
